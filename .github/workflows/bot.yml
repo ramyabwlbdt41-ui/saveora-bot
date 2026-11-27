@@ -1,0 +1,45 @@
+name: saveora-bot
+
+on:
+  schedule:
+    # كل 6 ساعات — كل تشغيل يعمل ~5 ساعات و55 دقيقة
+    - cron: "5 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: saveora-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --upgrade pip -q
+          pip install -q -r requirements.txt
+
+      - name: Run bot (5h55m then hand over to next run)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          DEFAULT_QUALITY: "720"
+          MAX_FILESIZE_MB: "49"
+          MAX_DURATION_MIN: "30"
+          MAX_CONCURRENT: "1"
+          SEPARATOR_MAX_MINUTES: "15"
+          SEPARATOR_ENGINE: "fast"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          timeout 21300 python -u bot.py || code=$?
+          echo "exit code: ${code:-0}"
