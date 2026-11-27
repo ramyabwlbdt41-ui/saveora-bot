@@ -94,7 +94,9 @@ def _find_sep_python() -> str | None:
     if importlib.util.find_spec("audio_separator") is not None:
         return sys.executable
     # على السيرفر (Linux) لا يوجد venv منفصل — نستخدم نفس المفسّر إن توفرت الحزم
-    if all(importlib.util.find_spec(m) is not None for m in ("numpy", "onnxruntime")):
+    has_numpy = importlib.util.find_spec("numpy") is not None
+    has_ort = importlib.util.find_spec("onnxruntime") is not None
+    if has_numpy and (has_ort or SEP_ENGINE != "mdx"):
         return sys.executable
     return None
 
@@ -1379,8 +1381,8 @@ async def on_media_action(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     uid = q.from_user.id
     job = JOBS.get(token)
     log.info(
-        "media action: mode=%s user=%s job=%s jobs=%s",
-        mode, uid, bool(job), len(JOBS),
+        "media action: mode=%s job=%s jobs=%s",
+        mode, bool(job), len(JOBS),
     )
 
     if not job:
