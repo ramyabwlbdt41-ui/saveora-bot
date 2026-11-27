@@ -2,9 +2,12 @@ name: saveora-bot
 
 on:
   schedule:
-    # كل 6 ساعات — كل تشغيل يعمل ~5 ساعات و55 دقيقة
+    # كل 6 ساعات — كل تشغيل يشتغل ~5 ساعات و55 دقيقة
     - cron: "5 */6 * * *"
   workflow_dispatch:
+  push:
+    paths:
+      - ".trigger"
 
 concurrency:
   group: saveora-bot
@@ -20,14 +23,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - name: Install deps
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
           python -m pip install --upgrade pip -q
-          pip install -q -r requirements.txt
+          pip install -q "python-telegram-bot>=21.6,<23" "yt-dlp>=2024.11.18" "python-dotenv>=1.0.1" "numpy>=1.26"
 
       - name: Run bot (5h55m then hand over to next run)
         env:
@@ -39,6 +41,8 @@ jobs:
           MAX_CONCURRENT: "1"
           SEPARATOR_MAX_MINUTES: "15"
           SEPARATOR_ENGINE: "fast"
+          MAX_JOBS: "12"
+          CACHE_MAX_MB: "350"
           PYTHONUNBUFFERED: "1"
         run: |
           timeout 21300 python -u bot.py || code=$?
