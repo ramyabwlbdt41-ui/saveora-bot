@@ -8,6 +8,10 @@ on:
     paths:
       - ".trigger-nova"
 
+permissions:
+  actions: write
+  contents: read
+
 concurrency:
   group: nova-bot
   cancel-in-progress: false
@@ -47,6 +51,7 @@ jobs:
           AI_KEY: ${{ secrets.NOVA_AI_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
+          date +%s > /tmp/run_started
           timeout 21000 python -u bot.py || code=$?
           echo "exit code: ${code:-0}"
 
@@ -56,3 +61,21 @@ jobs:
         with:
           path: nova/data/nova.db
           key: nova-db-${{ github.run_id }}
+
+      - name: Queue next run
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          started=$(cat /tmp/run_started 2>/dev/null || echo 0)
+          now=$(date +%s)
+          if [ $((now - started)) -lt 1200 ]; then
+            echo "run too short — skipping chain, cron will retry"
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/nova.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "next run queued"
