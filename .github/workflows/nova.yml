@@ -2,7 +2,7 @@ name: nova-bot
 
 on:
   schedule:
-    - cron: "40 */6 * * *"
+    - cron: "23,53 * * * *"
   workflow_dispatch:
   push:
     paths:
