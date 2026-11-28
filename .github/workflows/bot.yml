@@ -2,8 +2,8 @@ name: saveora-bot
 
 on:
   schedule:
-    # كل 6 ساعات (احتياطي — التسلسل الذاتي هو الأساس)
-    - cron: "5 */6 * * *"
+    # احتياطي كل 30 دقيقة — التسلسل الذاتي هو الأساس
+    - cron: "13,43 * * * *"
   workflow_dispatch:
   push:
     paths:
