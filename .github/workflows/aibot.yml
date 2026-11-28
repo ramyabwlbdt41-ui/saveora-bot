@@ -1,0 +1,66 @@
+name: aibot
+
+on:
+  schedule:
+    - cron: "35 */6 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - ".trigger-ai"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: aibot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        working-directory: aibot
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --upgrade pip -q
+          pip install -q -r requirements.txt
+
+      - name: Run bot
+        working-directory: aibot
+        env:
+          BOT_TOKEN: ${{ secrets.AIBOT_TOKEN }}
+          AI_PROVIDER: gemini
+          AI_KEY: ${{ secrets.AIBOT_AI_KEY }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          date +%s > /tmp/run_started
+          timeout 21000 python -u bot.py || code=$?
+          echo "exit code: ${code:-0}"
+
+      - name: Queue next run
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          started=$(cat /tmp/run_started 2>/dev/null || echo 0)
+          now=$(date +%s)
+          if [ $((now - started)) -lt 1200 ]; then
+            echo "run too short — skipping chain, cron will retry"
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/aibot.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "next run queued"
