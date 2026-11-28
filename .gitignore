@@ -1,0 +1,5 @@
+qurra/qurra.db
+qurra/qurra.db-journal
+qurra/qurra.db-wal
+qurra/qurra.db-shm
+qurra/data/qurra.db.tmp

@@ -26,6 +26,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Restore DB
+        run: |
+          if [ -f qurra/data/qurra.db ]; then
+            cp qurra/data/qurra.db qurra/qurra.db
+            echo "db restored"
+          else
+            echo "no saved db yet"
+          fi
+
       - name: Install deps
         working-directory: qurra
         run: |
@@ -37,8 +46,6 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.QUIZ_BOT_TOKEN }}
           MODE: polling
-          BASE_URL: ""
-          WEBHOOK_SECRET: change-me-to-something-long
           DATABASE_URL: sqlite+aiosqlite:///./qurra.db
           SUPPORT_URL: https://t.me/YourSupport
           CHANNEL_URL: https://t.me/YourChannel
@@ -52,37 +59,9 @@ jobs:
             sleep 600
             kill -0 "$BOT_PID" 2>/dev/null || break
             cd "$GITHUB_WORKSPACE"
-            python - <<'PY'
-import hashlib, os, sqlite3
-
-src = "qurra/qurra.db"
-tmp = "qurra/.db_backup"
-if os.path.exists(src):
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    con = sqlite3.connect(src)
-    dst = sqlite3.connect(tmp)
-    con.backup(dst)
-    dst.close()
-    con.close()
-
-def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-if os.path.exists(tmp):
-    if digest(tmp) != digest(src):
-        os.replace(tmp, src)
-        print("db changed -> will commit")
-    else:
-        os.remove(tmp)
-        print("db unchanged")
-PY
-            if ! git diff --quiet -- qurra/qurra.db; then
-              git add qurra/qurra.db
+            python .github/scripts/persist_db.py qurra/qurra.db qurra/data/qurra.db
+            if ! git diff --quiet -- qurra/data/qurra.db; then
+              git add qurra/data/qurra.db
               git commit -q -m "data: quiz db $(date -u '+%Y-%m-%d %H:%M')"
               git pull -q --rebase --no-edit origin main || true
               git push -q origin HEAD:main || true
