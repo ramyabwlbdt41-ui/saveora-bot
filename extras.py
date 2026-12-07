@@ -54,6 +54,7 @@ REF_BONUS = 5
 CH_BONUS = 5
 
 AI_KEY = os.getenv("AI_KEY", "").strip()
+_AI_KEY = AI_KEY
 AI_BASE = (os.getenv("AI_BASE", "") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
 AI_MODELS = [
     "gemini-3.1-flash-lite",
@@ -90,6 +91,31 @@ def db_path() -> Path:
     p = Path(B.DATA_DIR) / "credits.db"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def key_file() -> Path:
+    p = Path(B.DATA_DIR) / "ai.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def ai_key() -> str:
+    """المفتاح من البيئة أو من _data/ai.json (يُضبط بأمر /setkey من المالك)."""
+    global _AI_KEY
+    if _AI_KEY:
+        return _AI_KEY
+    try:
+        data = json.loads(key_file().read_text("utf-8"))
+        _AI_KEY = str(data.get("key") or "").strip()
+    except Exception:
+        _AI_KEY = ""
+    return _AI_KEY
+
+
+def save_key(key: str) -> None:
+    global _AI_KEY
+    _AI_KEY = key.strip()
+    key_file().write_text(json.dumps({"provider": "gemini", "key": _AI_KEY}), "utf-8")
 
 
 def _conn() -> sqlite3.Connection:
@@ -251,8 +277,9 @@ async def is_channel_member(context, uid: int) -> bool:
 # ---------------------------------------------------------------------------
 
 def _gemini_call(parts: list[dict], max_tokens: int = 4096) -> str:
-    if not AI_KEY:
-        raise RuntimeError("مفتاح الذكاء الاصطناعي غير مضبوط")
+    key = ai_key()
+    if not key:
+        raise RuntimeError("مفتاح الذكاء الاصطناعي غير مضبوط — أرسل /setkey للمالك")
     body = {
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.15, "maxOutputTokens": max_tokens},
@@ -260,7 +287,7 @@ def _gemini_call(parts: list[dict], max_tokens: int = 4096) -> str:
     payload = json.dumps(body).encode()
     last = ""
     for model in AI_MODELS:
-        url = f"{AI_BASE}/models/{model}:generateContent?key={AI_KEY}"
+        url = f"{AI_BASE}/models/{model}:generateContent?key={key}"
         for attempt in range(2):
             req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
             try:
@@ -742,8 +769,8 @@ async def do_stt(update: Update, context: ContextTypes.DEFAULT_TYPE, token: str)
     if job["uid"] != uid:
         await _edit(q, "⛔ هذا الملف ليس لك.")
         return
-    if not AI_KEY:
-        await _edit(q, "🧠 <b>التحويل غير مفعّل</b>\nالمالك لم يضبط مفتاح الذكاء الاصطناعي بعد.")
+    if not ai_key():
+        await _edit(q, "🧠 <b>التحويل غير مفعّل</b>\nالمالك يضبطه بأمر: <code>/setkey &lt;المفتاح&gt;</code>")
         return
     if job.get("duration") and job["duration"] > MAX_AUDIO_MIN * 60:
         await _edit(q, f"⏱ الحد {MAX_AUDIO_MIN} دقيقة للتحويل. جرّب مقطعاً أقصر.")
@@ -902,6 +929,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 def register(app) -> None:
     app.add_handler(CommandHandler("credits", cmd_credits))
+    app.add_handler(CommandHandler("setkey", cmd_setkey))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^ex\|"))
     app.add_handler(
         MessageHandler(
@@ -915,4 +943,50 @@ def register(app) -> None:
         ),
         group=1,
     )
-    B.log.info("✨ الإضافات جاهزة: تحويل كلام + عزل قوي + رصيد (AI=%s)", bool(AI_KEY))
+    B.log.info("✨ الإضافات جاهزة: تحويل كلام + عزل قوي + رصيد (AI=%s)", bool(ai_key()))
+
+
+async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """المالك فقط: /setkey <المفتاح> — يحفظه ويختبره فوراً."""
+    import asyncio
+
+    user = update.effective_user
+    if not B.is_admin(user.id):
+        return
+    args = context.args or []
+    if not args:
+        k = ai_key()
+        state = f"مضبوط ✅ (…{k[-6:]})" if k else "غير مضبوط ❌"
+        await update.message.reply_text(
+            f"🔑 مفتاح الذكاء الاصطناعي: {state}\n\n"
+            "لضبطه أرسل:\n<code>/setkey المفتاح</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if len(args) >= 2 and args[0].lower() in {"gemini", "google"}:
+        args = args[1:]
+    key = args[0].strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    notice = await context.bot.send_message(user.id, "🔍 أختبر المفتاح…")
+    save_key(key)
+    try:
+        reply = await asyncio.get_running_loop().run_in_executor(
+            None, _gemini_call, [{"text": "قل: جاهز"}], 16
+        )
+    except Exception as exc:  # noqa: BLE001
+        await notice.edit_text(
+            f"❌ <b>المفتاح لم يعمل</b>\n<code>{html.escape(str(exc)[:200])}</code>",
+            parse_mode="HTML",
+        )
+        return
+    await notice.edit_text(
+        "✅ <b>تم تفعيل تحويل الكلام والتلخيص</b>\n"
+        f"اختبار الرد: <code>{html.escape(reply[:40])}</code>\n\n"
+        "أرسل أي ملف صوت/فيديو وجرّب «📝 تحويل لكلام مكتوب».",
+        parse_mode="HTML",
+    )
