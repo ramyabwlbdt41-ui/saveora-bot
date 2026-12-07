@@ -30,7 +30,7 @@ jobs:
       - name: Restore DB
         uses: actions/cache/restore@v4
         with:
-          path: nova/data/nova.db
+          path: nova/data
           key: nova-db-${{ github.run_id }}
           restore-keys: |
             nova-db-
@@ -48,7 +48,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.NOVA_BOT_TOKEN }}
           AI_PROVIDER: gemini
-          AI_KEY: ${{ secrets.NOVA_AI_KEY }}
+          AI_KEY: ${{ secrets.NOVA_AI_KEY || secrets.AI_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
           date +%s > /tmp/run_started
@@ -59,7 +59,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: nova/data/nova.db
+          path: nova/data
           key: nova-db-${{ github.run_id }}
 
       - name: Queue next run
