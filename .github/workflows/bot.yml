@@ -28,6 +28,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Restore data (رصيد + إعدادات)
+        uses: actions/cache/restore@v4
+        with:
+          path: _data
+          key: saveora-data-${{ github.run_id }}
+          restore-keys: |
+            saveora-data-
+
       - name: Install deps
         run: |
           sudo apt-get update -qq
@@ -39,6 +47,8 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          AI_KEY: ${{ secrets.NOVA_AI_KEY || secrets.AI_KEY }}
+          REWARD_CHANNEL: ""
           DEFAULT_QUALITY: "720"
           MAX_FILESIZE_MB: "49"
           MAX_DURATION_MIN: "30"
@@ -52,6 +62,13 @@ jobs:
           date +%s > /tmp/run_started
           timeout 21300 python -u bot.py || code=$?
           echo "exit code: ${code:-0}"
+
+      - name: Save data (رصيد + إعدادات)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: _data
+          key: saveora-data-${{ github.run_id }}
 
       - name: Queue next run
         if: ${{ !cancelled() }}
