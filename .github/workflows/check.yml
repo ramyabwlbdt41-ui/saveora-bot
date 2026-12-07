@@ -29,32 +29,14 @@ jobs:
         env:
           AI_KEY: ${{ secrets.NOVA_AI_KEY || secrets.AI_KEY }}
         run: |
+          set +e
           {
             echo "=== $(date -u) ==="
-            python - <<'PY'
-import json, os, urllib.error, urllib.request
-key = os.getenv("AI_KEY", "")
-print("AI_KEY len:", len(key), "prefix:", key[:6])
-if not key:
-    raise SystemExit("NO KEY")
-for model in ("gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.8-flash"):
-    body = {"contents": [{"parts": [{"text": "قل: جاهز"}]}], "generationConfig": {"maxOutputTokens": 20}}
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=90) as r:
-            d = json.loads(r.read())
-        print(model, "OK ->", d["candidates"][0]["content"]["parts"][0]["text"][:60])
-        break
-    except urllib.error.HTTPError as e:
-        print(model, "HTTP", e.code, e.read().decode()[:120])
-    except Exception as e:
-        print(model, "ERR", type(e).__name__, str(e)[:120])
-PY
-            echo "=== code check ==="
-            python -c "import ast,sys; [ast.parse(open(f,encoding='utf-8').read()) for f in ('bot.py','extras.py','strong_sep.py')]; print('syntax OK')"
-            echo "=== files ==="
-            ls -la extras.py strong_sep.py | awk '{print $5, $9}'
+            python -u .github/scripts/aicheck.py
+            echo "=== syntax ==="
+            python -c "import ast; [ast.parse(open(f,encoding='utf-8').read()) for f in ('bot.py','extras.py','strong_sep.py')]; print('syntax OK')"
+            echo "=== sizes ==="
+            wc -c extras.py strong_sep.py bot.py
           } > /tmp/ai.txt 2>&1
           cat /tmp/ai.txt
           mkdir -p debug
@@ -70,6 +52,7 @@ PY
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -x
           for st in in_progress pending queued; do
             ids=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/runs?status=$st&per_page=20" \
