@@ -1,0 +1,10 @@
+=== Mon Dec  7 11:30:58 UTC 2026 ===
+AI_KEY len: 0 prefix: -
+NO KEY
+=== syntax ===
+syntax OK
+=== sizes ===
+ 35673 extras.py
+ 10304 strong_sep.py
+ 64130 bot.py
+110107 total
