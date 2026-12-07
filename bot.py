@@ -158,7 +158,11 @@ def welcome_text(name: str) -> str:
         "▸ روابط مباشرة <code>.mp4</code> و <code>.m3u8</code>\n\n"
         "بعد وصول الفيديو تظهر أزرار:\n"
         "🎵 <b>إزالة الموسيقى</b> — يبقى الكلام وحده\n"
+        "🎧 <b>العزل القوي</b> — جودة أعلى (3 مجاناً يومياً)\n"
+        "📝 <b>تحويل لكلام مكتوب</b> — نص + تلخيص بضغطة\n"
         "🎤 الكلام فقط · 🔇 بدون صوت\n\n"
+        "📁 أو أرسل أي ملف صوت/فيديو مباشرة — نفس الأزرار.\n"
+        "🎁 رصيدك ولينك الدعوة: /credits\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "🔒 لا تسجيل · لا إعلانات · بلا وسطاء\n"
         f"📦 حتى {MAX_MB} MB  ·  ⏱ حتى {MAX_DURATION_MIN} دقيقة"
@@ -173,7 +177,14 @@ HELP_TEXT = (
     "<b>3.</b> تحت الفيديو أزرار:\n"
     "   🎵 <b>إزالة الموسيقى</b> — يفصل الكلام عن الموسيقى والإيقاع ويُعيد الفيديو بصوت بشري فقط.\n"
     "   🎤 <b>الكلام فقط</b> — يرسل الصوت المفصول كملف صوتي.\n"
-    "   🔇 <b>بدون صوت</b> — يحذف المسار الصوتي بالكامل.\n\n"
+    "   🔇 <b>بدون صوت</b> — يحذف المسار الصوتي بالكامل.\n"
+    "   🎧 <b>العزل القوي</b> — فصل أدق للكلام عن الموسيقى (3 مرات مجاناً كل يوم).\n"
+    "   📝 <b>تحويل لكلام مكتوب</b> — نص كامل + زر «لخّصلي الكلام».\n\n"
+    "🎁 <b>الرصيد والدعوات</b>\n"
+    "• /credits — رصيدك ولينك الدعوة الخاص بك.\n"
+    "• كل صديق يدخل من لينكك = +5 مرات.\n"
+    "• الاشتراك بالقناة = +5 مرات هدية.\n"
+    "• المالك: بلا حدود.\n\n"
     "⚙️ <b>ملاحظات</b>\n"
     "• إزالة الموسيقى تعمل بالذكاء الاصطناعي: ممتازة، لكن ليست سحرية —\n"
     "  قد يبقى أثر خفيف أو يتغيّر طابع الصوت قليلاً.\n"
@@ -212,6 +223,11 @@ def media_keyboard(
         )
     if quality and quality not in {"1080", "audio"}:
         rows.append([InlineKeyboardButton("⬆️ نسخة 1080p", callback_data=f"mx|hd|{token}")])
+    try:
+        if _extras is not None:
+            rows.extend(_extras.extra_media_rows(token))
+    except Exception:  # noqa: BLE001
+        log.warning("extras media rows failed", exc_info=True)
     return InlineKeyboardMarkup(rows)
 
 
@@ -839,6 +855,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_markup=main_keyboard(),
         disable_web_page_preview=True,
     )
+    try:
+        if _extras is not None:
+            await _extras.on_start(update, context)
+    except Exception:  # noqa: BLE001
+        log.warning("extras on_start failed", exc_info=True)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1635,6 +1656,11 @@ def build_app() -> Application:
         )
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    try:
+        if _extras is not None:
+            _extras.register(app)
+    except Exception:  # noqa: BLE001
+        log.exception("تعذّر تسجيل الإضافات — البوت يعمل بدونها")
     app.add_error_handler(on_error)
     return app
 
@@ -1668,6 +1694,16 @@ def main() -> None:
         asyncio.run(serve(app))
     except (KeyboardInterrupt, SystemExit):
         log.info("تم الإيقاف.")
+
+
+# الإضافات (تحويل كلام · عزل قوي · رصيد) — لا تُوقف البوت إن فشلت
+try:
+    import extras as _extras  # noqa: E402
+
+    _extras.install(sys.modules[__name__])
+except Exception:  # noqa: BLE001
+    _extras = None
+    log.exception("تعذّر تحميل extras.py")
 
 
 if __name__ == "__main__":
