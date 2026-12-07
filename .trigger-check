@@ -1,0 +1,87 @@
+name: check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".trigger-check"
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: check
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify AI key
+        env:
+          AI_KEY: ${{ secrets.NOVA_AI_KEY || secrets.AI_KEY }}
+        run: |
+          {
+            echo "=== $(date -u) ==="
+            python - <<'PY'
+import json, os, urllib.error, urllib.request
+key = os.getenv("AI_KEY", "")
+print("AI_KEY len:", len(key), "prefix:", key[:6])
+if not key:
+    raise SystemExit("NO KEY")
+for model in ("gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.8-flash"):
+    body = {"contents": [{"parts": [{"text": "قل: جاهز"}]}], "generationConfig": {"maxOutputTokens": 20}}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            d = json.loads(r.read())
+        print(model, "OK ->", d["candidates"][0]["content"]["parts"][0]["text"][:60])
+        break
+    except urllib.error.HTTPError as e:
+        print(model, "HTTP", e.code, e.read().decode()[:120])
+    except Exception as e:
+        print(model, "ERR", type(e).__name__, str(e)[:120])
+PY
+            echo "=== code check ==="
+            python -c "import ast,sys; [ast.parse(open(f,encoding='utf-8').read()) for f in ('bot.py','extras.py','strong_sep.py')]; print('syntax OK')"
+            echo "=== files ==="
+            ls -la extras.py strong_sep.py | awk '{print $5, $9}'
+          } > /tmp/ai.txt 2>&1
+          cat /tmp/ai.txt
+          mkdir -p debug
+          cp /tmp/ai.txt debug/ai.txt
+          git config user.name "check"
+          git config user.email "check@users.noreply.github.com"
+          git add debug/ai.txt
+          git commit -q -m "check: ai $(date -u +%H:%M)" || true
+          git pull -q --rebase --no-edit origin main || true
+          git push -q origin HEAD:main || echo "push failed"
+
+      - name: Restart bot with new code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for st in in_progress pending queued; do
+            ids=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/runs?status=$st&per_page=20" \
+              | python -c "import json,sys; print(' '.join(str(r['id']) for r in json.load(sys.stdin).get('workflow_runs',[])))")
+            for id in $ids; do
+              echo "cancel $id ($st)"
+              curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/actions/runs/$id/cancel" > /dev/null
+            done
+          done
+          sleep 20
+          curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "restart dispatched"
