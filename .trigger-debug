@@ -1,0 +1,72 @@
+name: diag
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".trigger-debug"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: diag
+  cancel-in-progress: true
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --upgrade pip -q
+          pip install -q "python-telegram-bot>=21.6,<23" "yt-dlp>=2024.11.18" "python-dotenv>=1.0.1" "numpy>=1.26"
+
+      - name: Diagnose
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          NOVA_TOKEN: ${{ secrets.NOVA_BOT_TOKEN }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          SEPARATOR_ENGINE: fast
+          PYTHONUNBUFFERED: "1"
+        run: |
+          {
+            echo "=== date: $(date -u) ==="
+            echo "=== net: api.telegram.org ==="
+            curl -sS -o /dev/null -m 20 -w "connect=%{time_connect} total=%{time_total} http=%{http_code}\n" https://api.telegram.org/ || echo "curl failed"
+            echo "=== saveora getMe ==="
+            curl -sS -m 20 "https://api.telegram.org/bot${BOT_TOKEN}/getMe"; echo
+            echo "=== saveora getUpdates ==="
+            curl -sS -m 25 "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?limit=1"; echo
+            echo "=== nova getMe ==="
+            curl -sS -m 20 "https://api.telegram.org/bot${NOVA_TOKEN}/getMe"; echo
+            echo "=== nova getUpdates ==="
+            curl -sS -m 25 "https://api.telegram.org/bot${NOVA_TOKEN}/getUpdates?limit=1"; echo
+            echo "=== versions ==="
+            python -c "import telegram, yt_dlp, numpy; print('ptb', telegram.__version__, 'ytdlp', yt_dlp.version.__version__, 'numpy', numpy.__version__)" 2>&1
+            echo "=== bot.py (60s) ==="
+            timeout 60 python -u bot.py 2>&1 || echo "exit=$?"
+            echo "=== done ==="
+          } > /tmp/diag.txt 2>&1
+
+          sed -i "s|${BOT_TOKEN}|<BOT_TOKEN>|g" /tmp/diag.txt
+          sed -i "s|${NOVA_TOKEN}|<NOVA_TOKEN>|g" /tmp/diag.txt
+
+          mkdir -p debug
+          cp /tmp/diag.txt debug/last.txt
+          git config user.name "diag"
+          git config user.email "diag@users.noreply.github.com"
+          git add debug/last.txt
+          git commit -q -m "diag: $(date -u +%H:%M)" || true
+          git pull -q --rebase --no-edit origin main || true
+          git push -q origin HEAD:main || true
+          echo "diag written"
