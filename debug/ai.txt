@@ -1,10 +1,16 @@
-=== Mon Dec  7 11:30:58 UTC 2026 ===
-AI_KEY len: 0 prefix: -
-NO KEY
+=== Mon Dec  7 11:33:54 UTC 2026 ===
+AI_KEY           len=0
+NOVA_AI_KEY      len=0
+AIBOT_AI_KEY     len=0
+GEMINI_KEY       len=0
+GEMINI_API_KEY   len=0
+GOOGLE_API_KEY   len=0
+NOVA_KEY         len=0
+AIKEY            len=0
+AI_TOKEN         len=0
+OPENAI_KEY       len=0
+BOT_TOKEN len: 46
+NOVA_BOT_TOKEN len: 46
+NO KEY FOUND
 === syntax ===
 syntax OK
-=== sizes ===
- 35673 extras.py
- 10304 strong_sep.py
- 64130 bot.py
-110107 total
