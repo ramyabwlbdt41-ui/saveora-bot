@@ -21,38 +21,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Verify secrets
+      - name: Restart both bots with new code
         env:
-          SEC_AI_KEY: ${{ secrets.AI_KEY }}
-          SEC_NOVA_AI_KEY: ${{ secrets.NOVA_AI_KEY }}
-          SEC_AIBOT_AI_KEY: ${{ secrets.AIBOT_AI_KEY }}
-          SEC_GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          SEC_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          SEC_GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-          SEC_NOVA_KEY: ${{ secrets.NOVA_KEY }}
-          SEC_AIKEY: ${{ secrets.AIKEY }}
-          SEC_AI_TOKEN: ${{ secrets.AI_TOKEN }}
-          SEC_OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
-          SEC_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          SEC_NOVA_BOT_TOKEN: ${{ secrets.NOVA_BOT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set +e
-          {
-            echo "=== $(date -u) ==="
-            python -u .github/scripts/aicheck.py
-            echo "=== syntax ==="
-            python -c "import ast; [ast.parse(open(f,encoding='utf-8').read()) for f in ('bot.py','extras.py','strong_sep.py')]; print('syntax OK')"
-          } > /tmp/ai.txt 2>&1
-          cat /tmp/ai.txt
-          mkdir -p debug
-          cp /tmp/ai.txt debug/ai.txt
-          git config user.name "check"
-          git config user.email "check@users.noreply.github.com"
-          git add debug/ai.txt
-          git commit -q -m "check: secrets $(date -u +%H:%M)" || true
-          git pull -q --rebase --no-edit origin main || true
-          git push -q origin HEAD:main || echo "push failed"
+          set -x
+          for wf in bot.yml nova.yml; do
+            for st in in_progress pending queued; do
+              ids=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${{ github.repository }}/actions/workflows/$wf/runs?status=$st&per_page=20" \
+                | python -c "import json,sys; print(' '.join(str(r['id']) for r in json.load(sys.stdin).get('workflow_runs',[])))")
+              for id in $ids; do
+                echo "cancel $wf $id ($st)"
+                curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${{ github.repository }}/actions/runs/$id/cancel" > /dev/null
+              done
+            done
+          done
+          sleep 25
+          for wf in bot.yml nova.yml; do
+            curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/$wf/dispatches" \
+              -d '{"ref":"main"}'
+            echo "dispatched $wf"
+          done
