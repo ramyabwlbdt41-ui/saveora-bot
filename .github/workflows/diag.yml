@@ -7,6 +7,7 @@ on:
       - ".trigger-debug"
 
 permissions:
+  actions: write
   contents: write
 
 concurrency:
@@ -16,7 +17,7 @@ concurrency:
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -31,42 +32,53 @@ jobs:
           python -m pip install --upgrade pip -q
           pip install -q "python-telegram-bot>=21.6,<23" "yt-dlp>=2024.11.18" "python-dotenv>=1.0.1" "numpy>=1.26"
 
-      - name: Diagnose
+      - name: Probe and cancel pollers
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           NOVA_TOKEN: ${{ secrets.NOVA_BOT_TOKEN }}
-          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
-          SEPARATOR_ENGINE: fast
           PYTHONUNBUFFERED: "1"
         run: |
           {
             echo "=== date: $(date -u) ==="
-            echo "=== net: api.telegram.org ==="
-            curl -sS -o /dev/null -m 20 -w "connect=%{time_connect} total=%{time_total} http=%{http_code}\n" https://api.telegram.org/ || echo "curl failed"
-            echo "=== saveora getMe ==="
-            curl -sS -m 20 "https://api.telegram.org/bot${BOT_TOKEN}/getMe"; echo
-            echo "=== saveora getUpdates ==="
-            curl -sS -m 25 "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?limit=1"; echo
-            echo "=== nova getMe ==="
-            curl -sS -m 20 "https://api.telegram.org/bot${NOVA_TOKEN}/getMe"; echo
-            echo "=== nova getUpdates ==="
-            curl -sS -m 25 "https://api.telegram.org/bot${NOVA_TOKEN}/getUpdates?limit=1"; echo
-            echo "=== versions ==="
-            python -c "import telegram, yt_dlp, numpy; print('ptb', telegram.__version__, 'ytdlp', yt_dlp.version.__version__, 'numpy', numpy.__version__)" 2>&1
-            echo "=== bot.py (60s) ==="
-            timeout 60 python -u bot.py 2>&1 || echo "exit=$?"
-            echo "=== done ==="
-          } > /tmp/diag.txt 2>&1
-
-          sed -i "s|${BOT_TOKEN}|<BOT_TOKEN>|g" /tmp/diag.txt
-          sed -i "s|${NOVA_TOKEN}|<NOVA_TOKEN>|g" /tmp/diag.txt
-
+            python -u .github/scripts/probe.py 2>&1
+            echo "=== done probe ==="
+          } > /tmp/out.txt 2>&1
+          cat /tmp/out.txt
+          sed -i "s|${BOT_TOKEN}|<BOT_TOKEN>|g" /tmp/out.txt
+          sed -i "s|${NOVA_TOKEN}|<NOVA_TOKEN>|g" /tmp/out.txt
           mkdir -p debug
-          cp /tmp/diag.txt debug/last.txt
+          cp /tmp/out.txt debug/probe.txt
+
+      - name: Run bot live 150s
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          DEFAULT_QUALITY: "720"
+          MAX_FILESIZE_MB: "49"
+          MAX_DURATION_MIN: "30"
+          MAX_CONCURRENT: "1"
+          SEPARATOR_MAX_MINUTES: "15"
+          SEPARATOR_ENGINE: "fast"
+          MAX_JOBS: "12"
+          CACHE_MAX_MB: "350"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          {
+            echo "=== live bot $(date -u) ==="
+            timeout 150 python -u bot.py 2>&1 || echo "exit=$?"
+            echo "=== live done ==="
+          } > /tmp/live.txt 2>&1
+          sed -i "s|${BOT_TOKEN}|<BOT_TOKEN>|g" /tmp/live.txt
+          tail -c 20000 /tmp/live.txt > debug/live.txt
+
+      - name: Commit results
+        if: always()
+        run: |
           git config user.name "diag"
           git config user.email "diag@users.noreply.github.com"
-          git add debug/last.txt
+          git add -A debug || true
           git commit -q -m "diag: $(date -u +%H:%M)" || true
           git pull -q --rebase --no-edit origin main || true
-          git push -q origin HEAD:main || true
-          echo "diag written"
+          git push -q origin HEAD:main || echo "push failed"
