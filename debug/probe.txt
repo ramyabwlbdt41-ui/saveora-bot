@@ -1,0 +1,23 @@
+=== date: Mon Dec  7 10:54:56 UTC 2026 ===
+=== BEFORE ===
+[saveora] webhook url='' pending=0 last_err=None
+[nova] webhook url='' pending=0 last_err=None
+[saveora] probe: OK(n=0) 409 OK(n=0) 409 OK(n=0) 409
+[nova] probe: OK(n=0) OK(n=0) 409 OK(n=0) OK(n=0) OK(n=0)
+=== listing runs ===
+run bot.yml 47789864768 in_progress 2026-12-07T09:25:52Z
+run nova.yml 47760051172 in_progress 2026-12-07T05:57:12Z
+run nova.yml 47786605421 pending 2026-12-07T09:06:23Z
+=== cancelling ===
+cancel bot.yml 47789864768 in_progress
+cancel nova.yml 47760051172 in_progress
+cancel nova.yml 47786605421 pending
+wait 0: in_progress=2
+wait 1: in_progress=0
+=== AFTER ===
+[saveora] webhook url='' pending=0 last_err=None
+[nova] webhook url='' pending=0 last_err=None
+[saveora] probe: OK(n=0) OK(n=0) 409 OK(n=0) 409 OK(n=0)
+[nova] probe: OK(n=0) OK(n=0) 409 OK(n=0) 409 OK(n=0)
+=== done ===
+=== done probe ===
