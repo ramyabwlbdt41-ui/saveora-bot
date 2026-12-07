@@ -1,72 +1,117 @@
-name: diag
+"""Diagnose: who is polling the tokens, and are updates being consumed?"""
 
-on:
-  workflow_dispatch:
-  push:
-    paths:
-      - ".trigger-debug"
+import json
+import os
+import time
+import urllib.error
+import urllib.request
 
-permissions:
-  contents: write
+GH = os.environ["GH_TOKEN"]
+REPO = os.environ["REPO"]
+BOT = os.environ["BOT_TOKEN"]
+NOVA = os.environ["NOVA_TOKEN"]
 
-concurrency:
-  group: diag
-  cancel-in-progress: true
 
-jobs:
-  diag:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
+def api(path: str, method: str = "GET", payload: dict | None = None):
+    data = json.dumps(payload).encode() if payload else None
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}{path}",
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {GH}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "diag",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as r:
+        body = r.read()
+        return json.loads(body) if body else {}
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
-      - name: Install deps
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          python -m pip install --upgrade pip -q
-          pip install -q "python-telegram-bot>=21.6,<23" "yt-dlp>=2024.11.18" "python-dotenv>=1.0.1" "numpy>=1.26"
+def tg(token: str, method: str):
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}")
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read())
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "error_code": e.code}
 
-      - name: Diagnose
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          NOVA_TOKEN: ${{ secrets.NOVA_BOT_TOKEN }}
-          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
-          SEPARATOR_ENGINE: fast
-          PYTHONUNBUFFERED: "1"
-        run: |
-          {
-            echo "=== date: $(date -u) ==="
-            echo "=== net: api.telegram.org ==="
-            curl -sS -o /dev/null -m 20 -w "connect=%{time_connect} total=%{time_total} http=%{http_code}\n" https://api.telegram.org/ || echo "curl failed"
-            echo "=== saveora getMe ==="
-            curl -sS -m 20 "https://api.telegram.org/bot${BOT_TOKEN}/getMe"; echo
-            echo "=== saveora getUpdates ==="
-            curl -sS -m 25 "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?limit=1"; echo
-            echo "=== nova getMe ==="
-            curl -sS -m 20 "https://api.telegram.org/bot${NOVA_TOKEN}/getMe"; echo
-            echo "=== nova getUpdates ==="
-            curl -sS -m 25 "https://api.telegram.org/bot${NOVA_TOKEN}/getUpdates?limit=1"; echo
-            echo "=== versions ==="
-            python -c "import telegram, yt_dlp, numpy; print('ptb', telegram.__version__, 'ytdlp', yt_dlp.version.__version__, 'numpy', numpy.__version__)" 2>&1
-            echo "=== bot.py (60s) ==="
-            timeout 60 python -u bot.py 2>&1 || echo "exit=$?"
-            echo "=== done ==="
-          } > /tmp/diag.txt 2>&1
 
-          sed -i "s|${BOT_TOKEN}|<BOT_TOKEN>|g" /tmp/diag.txt
-          sed -i "s|${NOVA_TOKEN}|<NOVA_TOKEN>|g" /tmp/diag.txt
+def whinfo(name: str, token: str) -> None:
+    r = tg(token, "getWebhookInfo")
+    res = r.get("result") or {}
+    print(
+        f"[{name}] webhook url={res.get('url')!r} pending={res.get('pending_update_count')} "
+        f"last_err={res.get('last_error_message')!r}",
+        flush=True,
+    )
 
-          mkdir -p debug
-          cp /tmp/diag.txt debug/last.txt
-          git config user.name "diag"
-          git config user.email "diag@users.noreply.github.com"
-          git add debug/last.txt
-          git commit -q -m "diag: $(date -u +%H:%M)" || true
-          git pull -q --rebase --no-edit origin main || true
-          git push -q origin HEAD:main || true
-          echo "diag written"
+
+def poll_probe(name: str, token: str) -> None:
+    outs = []
+    for _ in range(6):
+        r = tg(token, "getUpdates?timeout=1&limit=1")
+        if r.get("ok"):
+            outs.append(f"OK(n={len(r.get('result') or [])})")
+        else:
+            outs.append(str(r.get("error_code")))
+        time.sleep(1)
+    print(f"[{name}] probe: {' '.join(outs)}", flush=True)
+
+
+print("=== BEFORE ===", flush=True)
+whinfo("saveora", BOT)
+whinfo("nova", NOVA)
+poll_probe("saveora", BOT)
+poll_probe("nova", NOVA)
+
+print("=== listing runs ===", flush=True)
+for wf in ("bot.yml", "nova.yml"):
+    for status in ("in_progress", "pending", "queued"):
+        try:
+            data = api(f"/actions/workflows/{wf}/runs?status={status}&per_page=20")
+        except Exception as exc:  # noqa: BLE001
+            print("list err", wf, status, exc, flush=True)
+            continue
+        for run in data.get("workflow_runs", []):
+            print("run", wf, run["id"], status, run["created_at"], flush=True)
+
+print("=== cancelling ===", flush=True)
+for wf in ("bot.yml", "nova.yml"):
+    for status in ("in_progress", "pending", "queued"):
+        try:
+            data = api(f"/actions/workflows/{wf}/runs?status={status}&per_page=20")
+        except Exception:  # noqa: BLE001
+            continue
+        for run in data.get("workflow_runs", []):
+            print("cancel", wf, run["id"], status, flush=True)
+            try:
+                api(f"/actions/runs/{run['id']}/cancel", "POST")
+            except Exception as exc:  # noqa: BLE001
+                print("  cancel err", exc, flush=True)
+
+for i in range(12):
+    time.sleep(10)
+    left = 0
+    for wf in ("bot.yml", "nova.yml"):
+        try:
+            data = api(f"/actions/workflows/{wf}/runs?status=in_progress&per_page=20")
+        except Exception:  # noqa: BLE001
+            continue
+        left += len(data.get("workflow_runs", []))
+    print(f"wait {i}: in_progress={left}", flush=True)
+    if left == 0:
+        break
+
+print("=== AFTER ===", flush=True)
+time.sleep(10)
+whinfo("saveora", BOT)
+whinfo("nova", NOVA)
+poll_probe("saveora", BOT)
+poll_probe("nova", NOVA)
+print("=== done ===", flush=True)
