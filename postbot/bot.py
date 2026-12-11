@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -49,6 +50,7 @@ HERE = Path(__file__).resolve().parent
 DATA_DIR = HERE / "_data"
 STATE_FILE = DATA_DIR / "state.json"
 BANNER = HERE / "assets" / "banner.png"
+IMPORT_FILE = HERE / "import" / "posts.json"
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -62,10 +64,11 @@ DEFAULT_STATE: dict[str, Any] = {
     "cycle": True,         # يعيد من البداية بعد آخر منشور
     "index": 0,            # المنشور التالي
     "next_at": 0.0,        # وقت النشر القادم (unix)
-    "posts": [],           # [{"ids": [..], "ts": ..}]
+    "posts": [],           # [{"ids": [..], "ts": ..}] أو [{"text": "..", "ts": ..}]
     "posted": 0,
     "errors": 0,
     "created": "",
+    "imported": [],        # بصمات ملفات الاستيراد التي أُضيفت
 }
 
 PENDING: dict[str, Any] = {}     # حالة إدخال المالك
@@ -104,6 +107,108 @@ def save_state() -> None:
         tmp.replace(STATE_FILE)
     except Exception:
         log.exception("save state failed")
+
+
+def import_pending() -> int:
+    """يضيف منشورات نصية من import/posts.json مرة واحدة فقط (بصمة الملف)."""
+    try:
+        raw = IMPORT_FILE.read_bytes()
+    except Exception:
+        return 0
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    if digest in (STATE.get("imported") or []):
+        return 0
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        log.exception("import: ملف JSON غير صالح")
+        return 0
+    items = data.get("posts") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return 0
+    added = 0
+    for it in items:
+        text = it.get("text") if isinstance(it, dict) else str(it)
+        text = (text or "").strip()
+        if not text:
+            continue
+        STATE["posts"].append({"text": text, "ts": int(time.time())})
+        added += 1
+    STATE.setdefault("imported", []).append(digest)
+    save_state()
+    log.info("imported %s posts from import/posts.json (%s)", added, digest)
+    return added
+
+
+async def _send_entry(context: ContextTypes.DEFAULT_TYPE, chat_id: int, entry: dict) -> None:
+    """ينشر منشوراً واحداً: نص جاهز أو رسالة/ألبوم محفوظ في محادثة المالك."""
+    text = (entry or {}).get("text")
+    if text:
+        if len(text) <= 4000:
+            await context.bot.send_message(
+                chat_id=chat_id, text=text, disable_web_page_preview=False
+            )
+        else:
+            for i in range(0, len(text), 4000):
+                await context.bot.send_message(chat_id=chat_id, text=text[i : i + 4000])
+        return
+    ids = [int(i) for i in entry.get("ids") or []]
+    if not ids:
+        raise ValueError("منشور فارغ")
+    if len(ids) == 1:
+        await context.bot.copy_message(chat_id=chat_id, from_chat_id=OWNER_ID, message_id=ids[0])
+    else:
+        await context.bot.copy_messages(chat_id=chat_id, from_chat_id=OWNER_ID, message_ids=ids)
+
+
+AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+NUM_LINE = re.compile(
+    r"(?m)^[ \t]*(?:#|رقم[ \t]*)?([0-9٠-٩۰-۹]{1,4})[ \t]*[.)\-–—:][ \t]*"
+)
+
+
+def split_numbered(text: str) -> list[str]:
+    """يقصّ رسالة فيها منشورات مرقّمة (1. / ٢) / 3- …) ويشيل الأرقام."""
+    if not text:
+        return []
+    cands: list[tuple[int, int, int]] = []
+    for m in NUM_LINE.finditer(text):
+        try:
+            num = int(m.group(1).translate(AR_DIGITS))
+        except ValueError:
+            continue
+        cands.append((m.start(), num, m.end()))
+    if len(cands) < 3:
+        return []
+
+    def longest_chain(only_from_one: bool) -> list[tuple[int, int, int]]:
+        best: list[tuple[int, int, int]] = []
+        for i, (s, n, e) in enumerate(cands):
+            if only_from_one and n not in (0, 1):
+                continue
+            run = [(s, n, e)]
+            expect = n + 1
+            for s2, n2, e2 in cands[i + 1 :]:
+                if n2 == expect:
+                    run.append((s2, n2, e2))
+                    expect += 1
+            if len(run) > len(best):
+                best = run
+        return best
+
+    chain = longest_chain(True)
+    if len(chain) < 3:
+        chain = longest_chain(False)
+    if len(chain) < 3:
+        return []
+
+    parts: list[str] = []
+    for i, (_s, _n, e) in enumerate(chain):
+        end = chain[i + 1][0] if i + 1 < len(chain) else len(text)
+        body = text[e:end].strip()
+        if body:
+            parts.append(body)
+    return parts
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +472,8 @@ async def start_add(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
         "➕ <b>وضع الإضافة مفعّل</b>\n"
         f"{sep()}\n"
         "أرسل الآن كل منشوراتك — نص، صورة، فيديو، أو ألبوم كامل.\n"
+        "ولو عندك رسالة طويلة فيها منشورات مرقّمة (1. 2. 3.)، ابعتّها متل ما هي:\n"
+        "البوت بيقصّها لحاله وبيشيل الأرقام.\n"
         "كل منشور بيوصل واحد واحد حسب الترتيب.\n\n"
         "⚠️ لا تحذف الرسائل من هنا بعد الإضافة — البوت بينشر منها مباشرة.",
         parse_mode=ParseMode.HTML,
@@ -429,6 +536,23 @@ async def on_owner_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if not PENDING.get("add"):
         return
+
+    # رسالة فيها منشورات مرقّمة → تُقصّ تلقائياً وتُضاف كمنشورات نصية
+    if msg.text:
+        chunks = split_numbered(msg.text)
+        if len(chunks) >= 3:
+            await _flush(force=True)
+            base = int(time.time())
+            for k, body in enumerate(chunks):
+                STATE["posts"].append({"text": body, "ts": base + k})
+            save_state()
+            log.info("split message into %s posts", len(chunks))
+            await msg.reply_text(
+                f"✂️ قصّيتها لـ <b>{len(chunks)}</b> منشور وأضفتهم بالترتيب.\n"
+                f"🗂 المجموع: <b>{len(STATE['posts'])}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
     ADD_BUFFER.append(
         {
@@ -527,21 +651,13 @@ async def post_one(context: ContextTypes.DEFAULT_TYPE, manual: bool = False) -> 
 
     idx = STATE["index"] % n
     entry = STATE["posts"][idx]
-    ids = [int(i) for i in entry.get("ids") or []]
-    if not ids:
+    if not entry.get("text") and not (entry.get("ids") or []):
         STATE["index"] = (idx + 1) % n
         save_state()
         return False
 
     try:
-        if len(ids) == 1:
-            await context.bot.copy_message(
-                chat_id=STATE["target"], from_chat_id=OWNER_ID, message_id=ids[0]
-            )
-        else:
-            await context.bot.copy_messages(
-                chat_id=STATE["target"], from_chat_id=OWNER_ID, message_ids=ids
-            )
+        await _send_entry(context, STATE["target"], entry)
     except (RetryAfter, TimedOut, NetworkError) as exc:
         log.warning("post retry: %r", exc)
         STATE["errors"] += 1
@@ -602,6 +718,7 @@ async def post_one(context: ContextTypes.DEFAULT_TYPE, manual: bool = False) -> 
 async def scheduler(context: ContextTypes.DEFAULT_TYPE) -> None:
     while True:
         try:
+            import_pending()
             if STATE["running"] and STATE["target"] and STATE["posts"]:
                 now = time.time()
                 if not STATE["next_at"]:
@@ -762,12 +879,8 @@ async def _preview_next(context: ContextTypes.DEFAULT_TYPE) -> None:
         await context.bot.send_message(OWNER_ID, "🗂 ما في منشورات بعد.")
         return
     idx = STATE["index"] % n
-    ids = [int(i) for i in STATE["posts"][idx].get("ids") or []]
     try:
-        if len(ids) == 1:
-            await context.bot.copy_message(chat_id=OWNER_ID, from_chat_id=OWNER_ID, message_id=ids[0])
-        else:
-            await context.bot.copy_messages(chat_id=OWNER_ID, from_chat_id=OWNER_ID, message_ids=ids)
+        await _send_entry(context, OWNER_ID, STATE["posts"][idx])
         await context.bot.send_message(OWNER_ID, f"👁 منشور <b>{idx + 1}/{n}</b> (معاينة)", parse_mode=ParseMode.HTML)
     except Exception as exc:  # noqa: BLE001
         await context.bot.send_message(OWNER_ID, f"⚠️ المعاينة فشلت: <code>{html.escape(str(exc)[:150])}</code>", parse_mode=ParseMode.HTML)
