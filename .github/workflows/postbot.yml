@@ -1,0 +1,78 @@
+name: postbot
+
+on:
+  schedule:
+    # احتياطي كل 30 دقيقة — التسلسل الذاتي هو الأساس
+    - cron: "2,32 * * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - ".trigger-post"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: postbot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore data (المنشورات + الإعدادات)
+        uses: actions/cache/restore@v4
+        with:
+          path: postbot/_data
+          key: postbot-data-${{ github.run_id }}
+          restore-keys: |
+            postbot-data-
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -q "python-telegram-bot>=21.6,<23"
+
+      - name: Run bot
+        working-directory: postbot
+        env:
+          BOT_TOKEN: ${{ secrets.POSTBOT_TOKEN }}
+          OWNER_ID: "1732018269"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          date +%s > /tmp/run_started
+          timeout 21300 python -u bot.py || code=$?
+          echo "exit code: ${code:-0}"
+
+      - name: Save data (المنشورات + الإعدادات)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: postbot/_data
+          key: postbot-data-${{ github.run_id }}
+
+      - name: Queue next run
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          started=$(cat /tmp/run_started 2>/dev/null || echo 0)
+          now=$(date +%s)
+          if [ $((now - started)) -lt 1200 ]; then
+            echo "run too short — skipping chain, cron will retry"
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/postbot.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "next run queued"
