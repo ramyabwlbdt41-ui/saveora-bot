@@ -32,9 +32,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: postbot/_data
-          key: postbot-data-${{ github.run_id }}
+          key: postbot-data-v2-${{ github.run_id }}
           restore-keys: |
-            postbot-data-
+            postbot-data-v2-
 
       - name: Install deps
         run: |
@@ -57,7 +57,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: postbot/_data
-          key: postbot-data-${{ github.run_id }}
+          key: postbot-data-v2-${{ github.run_id }}
 
       - name: Queue next run
         if: ${{ !cancelled() }}
