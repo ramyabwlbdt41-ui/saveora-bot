@@ -311,6 +311,28 @@ def cookie_opts() -> dict[str, Any]:
     return {}
 
 
+_TRANSIENT_HINTS = (
+    "429",
+    "too many requests",
+    "empty media response",
+    "502",
+    "503",
+    "504",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "temporarily",
+    "try again",
+)
+
+
+def is_transient(exc: BaseException) -> bool:
+    """هل الخطأ مؤقت (حظر لحظي/شبكة) ويستحق إعادة المحاولة؟"""
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(h in text for h in _TRANSIENT_HINTS)
+
+
 def ffmpeg_path() -> str | None:
     env = os.getenv("FFMPEG_LOCATION", "").strip()
     if env:
@@ -1129,18 +1151,33 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "cachedir": False,
         }
         opts.update(cookie_opts())
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=False) or {}
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    return ydl.extract_info(url, download=False) or {}
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                if attempt == 2 or not is_transient(exc):
+                    raise
+                log.warning("probe retry %s after %r", attempt + 1, exc)
+                time.sleep(2 + attempt * 5)
+        raise last  # pragma: no cover
 
     try:
-        info = await asyncio.wait_for(loop.run_in_executor(None, probe), timeout=40)
+        info = await asyncio.wait_for(loop.run_in_executor(None, probe), timeout=90)
     except asyncio.TimeoutError:
         await status.edit_text("⌛️ الرابط لم يستجب. جرّب مرة أخرى.")
         return
     except Exception as exc:  # noqa: BLE001
+        hint = (
+            "\n\n<i>الموقع حظر الطلبات مؤقتاً (429) — أعد إرسال الرابط بعد نصف دقيقة.</i>"
+            if is_transient(exc)
+            else ""
+        )
         await status.edit_text(
             "❌ <b>تعذّر قراءة الرابط</b>\n\n"
-            f"<code>{html.escape(str(exc)[:280])}</code>",
+            f"<code>{html.escape(str(exc)[:280])}</code>{hint}",
             parse_mode="HTML",
         )
         return
@@ -1194,8 +1231,18 @@ async def download_and_send(
 
             def work(qq: str = q, od: Path = outdir) -> dict[str, Any]:
                 opts = build_ydl_opts(qq, od, hook, progressive_first=progressive_first)
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    return ydl.extract_info(url, download=True) or {}
+                last: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            return ydl.extract_info(url, download=True) or {}
+                    except Exception as exc:  # noqa: BLE001
+                        last = exc
+                        if attempt == 1 or not is_transient(exc):
+                            raise
+                        log.warning("download retry %s after %r", attempt + 1, exc)
+                        time.sleep(4)
+                raise last  # pragma: no cover
 
             task = loop.run_in_executor(None, work)
             last_edit = 0.0
@@ -1230,7 +1277,11 @@ async def download_and_send(
                 await status.edit_text(
                     "❌ <b>تعذّر التحميل</b>\n\n"
                     f"<code>{html.escape(str(exc)[:300])}</code>\n\n"
-                    "تأكد أن الرابط عام، أو أضف <code>cookies.txt</code> للمواقع التي تطلب دخول.",
+                    + (
+                        "الموقع حظر الطلبات مؤقتاً (429) — أعد إرسال الرابط بعد نصف دقيقة."
+                        if is_transient(exc)
+                        else "تأكد أن الرابط عام، أو أضف <code>cookies.txt</code> للمواقع التي تطلب دخول."
+                    ),
                     parse_mode="HTML",
                 )
                 return
