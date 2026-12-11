@@ -1,0 +1,23 @@
+== 1. yt-dlp default ==
+yt-dlp 2026.12.06
+OK: DgSLAxbIT7l Video by abd_alrahman.21 formats: [('dash-2185059512886865a', 'm4a', None), ('1', 'mp4', None), ('2', 'mp4', None), ('3', 'mp4', None), ('dash-2185068536219296v', 'mp4', 640), ('dash-2185068539552629v', 'mp4', 960), ('dash-2185068532885963v', 'mp4', 1280), ('dash-2185068542885962v', 'mp4', 1920)]
+
+== 2. yt-dlp mobile UA + referer ==
+ERROR: [Instagram] DgSLAxbIT7l: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in. If it is not, then use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Otherwise, if the post is accessible in browser without being logged-in, please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
+FAIL: DownloadError ERROR: [Instagram] DgSLAxbIT7l: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in. If it is not, then use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to
+
+== 3. embed pages ==
+https://www.instagram.com/reel/DgSLAxbIT7l/embed/captioned/ -> HTTP 200 len=625100 match=None url=None
+   head: <!DOCTYPE html><html class="_9dls _ar44" lang="en" dir="ltr"><head><link data-default-icon="https://static.cdninstagram.com/rsrc.php/yr/r/rzWiSjZRxk5.webp" rel="icon" sizes="192x192" href="https://sta
+https://www.instagram.com/reel/DgSLAxbIT7l/embed/ -> HTTP 200 len=625090 match=None url=None
+   head: <!DOCTYPE html><html class="_9dls _ar44" lang="en" dir="ltr"><head><link data-default-icon="https://static.cdninstagram.com/rsrc.php/yr/r/rzWiSjZRxk5.webp" rel="icon" sizes="192x192" href="https://sta
+https://www.instagram.com/p/DgSLAxbIT7l/embed/captioned/ -> HTTP 200 len=625550 match=None url=None
+   head: <!DOCTYPE html><html class="_9dls _ar44" lang="en" dir="ltr"><head><link data-default-icon="https://static.cdninstagram.com/rsrc.php/yr/r/rzWiSjZRxk5.webp" rel="icon" sizes="192x192" href="https://sta
+
+== 4. mobile embed ==
+mobile embed -> HTTP 200 len=228854 match=None url=None
+
+== 5. oembed ==
+oembed -> HTTP 200 {"version":"1.0","title":"","author_name":"abd_alrahman.21","author_url":"https://www.instagram.com/abd_alrahman.21","author_id":10609308008,"media_id":"4040340247284891365_10609308008","provider_name
+
+== done ==
