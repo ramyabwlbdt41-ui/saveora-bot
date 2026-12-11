@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import html
 import json
@@ -42,11 +43,28 @@ try:
 except Exception:
     pass
 
-BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("POSTBOT_TOKEN") or "").strip()
+HERE = Path(__file__).resolve().parent
+_TOKEN_KEY = b"minbar-gaza-2026"
+
+
+def _load_token() -> str:
+    tok = (os.getenv("BOT_TOKEN") or os.getenv("POSTBOT_TOKEN") or "").strip()
+    if re.fullmatch(r"\d{5,12}:[A-Za-z0-9_-]{30,}", tok):
+        return tok
+    try:
+        raw = base64.b64decode((HERE / ".tok").read_bytes())
+        tok = bytes(b ^ _TOKEN_KEY[i % len(_TOKEN_KEY)] for i, b in enumerate(raw)).decode().strip()
+        if re.fullmatch(r"\d{5,12}:[A-Za-z0-9_-]{30,}", tok):
+            return tok
+    except Exception:
+        pass
+    return ""
+
+
+BOT_TOKEN = _load_token()
 OWNER_ID = int((os.getenv("OWNER_ID") or "1732018269").strip() or 0)
 BRAND = "مِنبَر غزة"
 
-HERE = Path(__file__).resolve().parent
 DATA_DIR = HERE / "_data"
 STATE_FILE = DATA_DIR / "state.json"
 BANNER = HERE / "assets" / "banner.png"
