@@ -57,7 +57,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("postbot")
 
 DEFAULT_STATE: dict[str, Any] = {
-    "target": 0,           # معرّف القناة/المجموعة
+    "targets": [],         # [{"id": -100..., "name": "...", "ok": True}]
+    "target": 0,           # قديم — يُهاجَر تلقائياً إلى targets
     "target_name": "",
     "interval": 15,        # دقائق بين منشور وآخر
     "running": True,
@@ -91,6 +92,19 @@ def load_state() -> dict[str, Any]:
         out.update({k: v for k, v in data.items() if k in DEFAULT_STATE})
     if not isinstance(out.get("posts"), list):
         out["posts"] = []
+    if not isinstance(out.get("targets"), list):
+        out["targets"] = []
+    if not out["targets"] and out.get("target"):
+        try:
+            out["targets"] = [
+                {
+                    "id": int(out["target"]),
+                    "name": html.unescape(str(out.get("target_name") or out["target"])),
+                    "ok": True,
+                }
+            ]
+        except Exception:
+            out["targets"] = []
     if not out.get("created"):
         out["created"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return out
@@ -107,6 +121,28 @@ def save_state() -> None:
         tmp.replace(STATE_FILE)
     except Exception:
         log.exception("save state failed")
+
+
+def add_target(cid: int, name: str) -> bool:
+    """يضيف قناة/مجموعة للوجهات. يرجع True إذا كانت جديدة."""
+    cid = int(cid)
+    for t in STATE["targets"]:
+        if int(t.get("id") or 0) == cid:
+            t["name"] = (name or t.get("name") or str(cid))[:120]
+            t["ok"] = True
+            save_state()
+            return False
+    STATE["targets"].append({"id": cid, "name": (name or str(cid))[:120], "ok": True})
+    save_state()
+    return True
+
+
+def remove_target(idx: int) -> bool:
+    if 0 <= idx < len(STATE["targets"]):
+        STATE["targets"].pop(idx)
+        save_state()
+        return True
+    return False
 
 
 def import_pending() -> int:
@@ -220,7 +256,7 @@ def sep(n: int = 18) -> str:
 
 
 def next_in() -> str:
-    if not STATE["running"] or not STATE["target"] or not STATE["posts"]:
+    if not STATE["running"] or not STATE["targets"] or not STATE["posts"]:
         return "—"
     left = int(STATE["next_at"] - time.time())
     if left <= 0:
@@ -232,16 +268,27 @@ def next_in() -> str:
     return f"{m} د {s} ث"
 
 
+def targets_line() -> str:
+    ts = STATE.get("targets") or []
+    if not ts:
+        return "📡 الوجهات: <b>غير محددة</b>"
+    names = " · ".join(
+        f"<b>{html.escape(str(t.get('name') or t.get('id')))}</b>" for t in ts[:3]
+    )
+    if len(ts) > 3:
+        names += f" <i>+{len(ts) - 3}</i>"
+    return f"📡 الوجهات ({len(ts)}): {names}"
+
+
 def panel_text() -> str:
     n = len(STATE["posts"])
     idx = STATE["index"]
-    target = STATE.get("target_name") or (f"<code>{STATE['target']}</code>" if STATE["target"] else "غير محددة")
     run = "🟢 يعمل" if STATE["running"] else "🔴 متوقف"
     lines = [
         f"🕌 <b>{BRAND}</b>",
         f"<i>نشر منشورات غزة … بهدوء وانتظام</i>",
         sep(),
-        f"📡 القناة: <b>{target}</b>",
+        targets_line(),
         f"⏱ كل: <b>{STATE['interval']} دقيقة</b>  ·  {run}",
         f"🗂 المنشورات: <b>{n}</b>  ·  التالي: <b>{min(idx + 1, n) if n else 0}</b>",
         f"🔁 التكرار: <b>{'مفعّل' if STATE['cycle'] else 'مرة واحدة'}</b>",
@@ -249,8 +296,8 @@ def panel_text() -> str:
         f"⏳ المنشور القادم: <b>{next_in()}</b>",
         sep(),
     ]
-    if not STATE["target"]:
-        lines.append("❗️ اربط القناة أولاً من زر «📡 القناة»")
+    if not STATE["targets"]:
+        lines.append("❗️ اربط وجهة أولاً من زر «📡 الوجهات» (قناة أو مجموعة).")
     elif not n:
         lines.append("❗️ أضف منشوراتك من زر «➕ إضافة منشورات»")
     return "\n".join(lines)
@@ -258,6 +305,8 @@ def panel_text() -> str:
 
 def panel_kb() -> InlineKeyboardMarkup:
     running = STATE["running"]
+    n_targets = len(STATE.get("targets") or [])
+    label = f"📡 الوجهات ({n_targets})" if n_targets else "📡 الوجهات"
     return InlineKeyboardMarkup(
         [
             [
@@ -266,7 +315,7 @@ def panel_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(f"⏱ المدة ({STATE['interval']} د)", callback_data="pb|interval"),
-                InlineKeyboardButton("📡 القناة", callback_data="pb|chat"),
+                InlineKeyboardButton(label, callback_data="pb|chat"),
             ],
             [
                 InlineKeyboardButton("⏸ إيقاف" if running else "▶️ تشغيل", callback_data="pb|toggle"),
@@ -281,6 +330,40 @@ def panel_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("🚀 انشر الآن", callback_data="pb|now")],
         ]
     )
+
+
+def targets_text() -> str:
+    ts = STATE.get("targets") or []
+    lines = [
+        f"📡 <b>وجهات النشر</b> ({len(ts)})",
+        sep(),
+        targets_line(),
+        "",
+        "• <b>قناة:</b> أرسل <code>@اسم_القناة</code> من هنا.",
+        "• <b>مجموعة:</b> ضيف البوت جوّاها واكتب <code>/reg</code>.",
+        "• أو <b>حوّل</b> رسالة من القناة لهون.",
+        "",
+        "البوت لازم يكون <b>أدمن</b> بكل وجهة، وبيستحمل عدة مجموعات + قناة مع بعض.",
+    ]
+    return "\n".join(lines)
+
+
+def targets_kb() -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for i, t in enumerate(STATE.get("targets") or []):
+        mark = "" if t.get("ok", True) else "⚠️ "
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{mark}{str(t.get('name') or t.get('id'))[:32]}",
+                    callback_data="pb|noop",
+                ),
+                InlineKeyboardButton("🗑", callback_data=f"pb|rmchat|{i}"),
+            ]
+        )
+    rows.append([InlineKeyboardButton("➕ كيف أضيف وجهة؟", callback_data="pb|chatadd")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="pb|panel")])
+    return InlineKeyboardMarkup(rows)
 
 
 def interval_kb() -> InlineKeyboardMarkup:
@@ -326,14 +409,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if BANNER.exists():
         try:
-            await context.bot.send_photo(
-                chat_id=update.message.chat_id,
-                photo=BANNER.open("rb"),
-                caption=panel_text(),
-                parse_mode=ParseMode.HTML,
-                reply_markup=panel_kb(),
-            )
-            return
+            await context.bot.send_photo(chat_id=update.message.chat_id, photo=BANNER.open("rb"))
         except Exception:
             log.warning("banner send failed", exc_info=True)
     await update.message.reply_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
@@ -354,12 +430,11 @@ async def cmd_setchat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     PENDING["chat"] = True
     await update.message.reply_text(
-        "📡 <b>ربط القناة/المجموعة</b>\n\n"
-        "أرسل أحد التالي:\n"
-        "• معرّفها: <code>@my_channel</code>\n"
-        "• أو رابطها: <code>https://t.me/my_channel</code>\n"
-        "• أو <b>حوّل</b> أي رسالة منها إلى هنا\n\n"
-        "⚠️ لازم تضيف البوت <b>أدمن</b> بالقناة/المجموعة أولاً.",
+        "📡 <b>إضافة وجهة نشر</b>\n\n"
+        "• للقنوات/public groups: أرسل <code>@my_channel</code> أو رابطها.\n"
+        "• لأي مجموعة: ضيف البوت فيها واكتب <code>/reg</code> جوّاها.\n"
+        "• أو <b>حوّل</b> أي رسالة من القناة إلى هنا.\n\n"
+        "⚠️ لازم البوت يكون <b>أدمن</b> حتى ينشر.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -390,20 +465,63 @@ async def apply_chat_arg(update: Update, context: ContextTypes.DEFAULT_TYPE, tex
     except Exception:
         is_admin = False
 
-    STATE["target"] = chat.id
-    STATE["target_name"] = html.escape(chat.title or chat.username or str(chat.id))
-    save_state()
+    title = chat.title or chat.username or str(chat.id)
+    add_target(chat.id, title)
 
-    note = "✅ البوت أدمن — جاهز للنشر." if is_admin else (
+    note = "✅ البوت موجود — جاهز للنشر." if is_admin else (
         "⚠️ البوت <b>ليس أدمن</b> بعد. أضفه أدمن (صلاحية نشر) وإلا سيفشل النشر."
     )
     await update.message.reply_text(
-        f"📡 <b>تم الربط</b>\n{sep()}\n"
-        f"الاسم: <b>{STATE['target_name']}</b>\n"
-        f"المعرّف: <code>{chat.id}</code>\n\n{note}",
+        f"📡 <b>تمت إضافة وجهة</b>\n{sep()}\n"
+        f"الاسم: <b>{html.escape(title)}</b>\n"
+        f"المعرّف: <code>{chat.id}</code>\n"
+        f"الوجهات: <b>{len(STATE['targets'])}</b>\n\n{note}",
         parse_mode=ParseMode.HTML,
         reply_markup=panel_kb(),
     )
+
+
+async def cmd_reg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يُرسَل داخل المجموعة/القناة: /reg — نفسّرها كوجهة نشر."""
+    msg = update.message
+    chat = update.effective_chat
+    user = update.effective_user
+    if msg is None or chat is None or user is None or not owner_only(user.id):
+        return
+    if chat.type not in {"group", "supergroup", "channel"}:
+        await msg.reply_text("أرسل /reg داخل المجموعة نفسها.")
+        return
+    me = await context.bot.get_me()
+    try:
+        member = await context.bot.get_chat_member(chat.id, me.id)
+        is_admin = member.status in {"administrator", "creator"}
+    except Exception:
+        is_admin = False
+    add_target(chat.id, chat.title or str(chat.id))
+    note = "✅ أدمن — جاهز." if is_admin else "⚠️ خلّيني أدمن بهاي المجموعة وإلا ما بقدر أنشر."
+    await msg.reply_text(
+        f"📡 <b>تمت إضافة الوجهة</b>\n{sep()}\n"
+        f"<b>{html.escape(chat.title or str(chat.id))}</b>\n"
+        f"الوجهات: <b>{len(STATE['targets'])}</b>\n\n{note}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_unreg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    chat = update.effective_chat
+    user = update.effective_user
+    if msg is None or chat is None or user is None or not owner_only(user.id):
+        return
+    idx = next(
+        (i for i, t in enumerate(STATE["targets"]) if int(t.get("id") or 0) == chat.id),
+        None,
+    )
+    if idx is None:
+        await msg.reply_text("هاي الوجهة مش مضافة.")
+        return
+    remove_target(idx)
+    await msg.reply_text(f"🗑 انحذفت. الوجهات: <b>{len(STATE['targets'])}</b>", parse_mode=ParseMode.HTML)
 
 
 async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -448,13 +566,16 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         f"🕌 <b>{BRAND}</b> — دليل سريع\n{sep()}\n"
-        "<b>1)</b> أضف البوت <b>أدمن</b> في قناتك/مجموعتك.\n"
-        "<b>2)</b> اضغط «📡 القناة» وأرسل @اسم_القناة.\n"
-        "<b>3)</b> اضغط «➕ إضافة منشورات» وأرسل كل منشوراتك (نص/صورة/فيديو/ألبوم).\n"
-        "<b>4)</b> «✅ خلصت» ثم حدّد المدة «⏱».\n\n"
+        "<b>1)</b> ضيف البوت <b>أدمن</b> بكل قناة/مجموعة بدك ينشر فيها.\n"
+        "<b>2)</b> أضف الوجهات: زر «📡 الوجهات» ← أرسل @اسم_القناة.\n"
+        "   وللمجموعات: اكتب <code>/reg</code> جوّا المجموعة نفسها.\n"
+        "<b>3)</b> «➕ إضافة منشورات» ← ابعت منشوراتك (نص/صورة/فيديو/ألبوم/مرقّمة).\n"
+        "<b>4)</b> «✅ خلصت» ← «⏱ المدة» ← 15 دقيقة.\n\n"
+        "البوت بينشر نفس المنشور بكل الوجهات بنفس اللحظة.\n\n"
         "أوامر سريعة:\n"
         "<code>/panel</code> · <code>/add</code> · <code>/done</code>\n"
-        "<code>/setchat @name</code> · <code>/interval 15</code> · <code>/status</code>",
+        "<code>/setchat @name</code> · <code>/reg</code> · <code>/unreg</code>\n"
+        "<code>/interval 15</code> · <code>/status</code>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -486,7 +607,6 @@ async def finish_add(context: ContextTypes.DEFAULT_TYPE) -> None:
     PENDING.pop("add", None)
     await _flush(force=True)
     n = len(STATE["posts"])
-    target = STATE.get("target_name") or "غير محددة"
     if STATE["index"] >= n:
         STATE["index"] = 0
         STATE["next_at"] = time.time() + STATE["interval"] * 60
@@ -494,7 +614,7 @@ async def finish_add(context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         f"✅ <b>تم تثبيت المنشورات</b>\n{sep()}\n"
         f"🗂 العدد الكلي: <b>{n}</b>\n"
-        f"📡 القناة: <b>{html.escape(target)}</b>\n"
+        f"📡 الوجهات: <b>{len(STATE['targets'])}</b>\n"
         f"⏱ كل: <b>{STATE['interval']} دقيقة</b>\n"
         f"⏳ الأول بعد: <b>{next_in()}</b>"
     )
@@ -572,13 +692,11 @@ async def _set_chat_direct(update: Update, context: ContextTypes.DEFAULT_TYPE, c
         is_admin = member.status in {"administrator", "creator"}
     except Exception:
         is_admin = False
-    STATE["target"] = cid
-    STATE["target_name"] = html.escape(title)
-    save_state()
+    add_target(cid, title)
     note = "✅ البوت أدمن — جاهز للنشر." if is_admin else "⚠️ أضف البوت أدمن وإلا سيفشل النشر."
     await update.message.reply_text(
-        f"📡 <b>تم الربط</b>\n{sep()}\nالاسم: <b>{STATE['target_name']}</b>\n"
-        f"المعرّف: <code>{cid}</code>\n\n{note}",
+        f"📡 <b>تمت إضافة وجهة</b>\n{sep()}\nالاسم: <b>{html.escape(title)}</b>\n"
+        f"المعرّف: <code>{cid}</code>\nالوجهات: <b>{len(STATE['targets'])}</b>\n\n{note}",
         parse_mode=ParseMode.HTML,
         reply_markup=panel_kb(),
     )
@@ -625,7 +743,7 @@ async def _update_status() -> None:
         await STATUS_MSG.edit_text(
             f"➕ <b>وضع الإضافة مفعّل</b>\n{sep()}\n"
             f"🗂 وصل حتى الآن: <b>{n}</b> منشور\n"
-            f"📡 القناة: <b>{STATE.get('target_name') or 'غير محددة'}</b>\n\n"
+            f"📡 الوجهات: <b>{len(STATE['targets'])}</b>\n\n"
             "كمّل الإرسال … واضغط «✅ خلصت» بالنهاية.",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ خلصت", callback_data="pb|done")]]),
@@ -640,9 +758,10 @@ async def _update_status() -> None:
 
 async def post_one(context: ContextTypes.DEFAULT_TYPE, manual: bool = False) -> bool:
     n = len(STATE["posts"])
-    if not STATE["target"]:
+    targets = STATE.get("targets") or []
+    if not targets:
         if manual:
-            await context.bot.send_message(OWNER_ID, "❗️ اربط القناة أولاً (📡 القناة).")
+            await context.bot.send_message(OWNER_ID, "❗️ أضف وجهة أولاً (📡 الوجهات).")
         return False
     if n == 0:
         if manual:
@@ -656,37 +775,40 @@ async def post_one(context: ContextTypes.DEFAULT_TYPE, manual: bool = False) -> 
         save_state()
         return False
 
-    try:
-        await _send_entry(context, STATE["target"], entry)
-    except (RetryAfter, TimedOut, NetworkError) as exc:
-        log.warning("post retry: %r", exc)
+    sent = 0
+    failed: list[str] = []
+    for t in targets:
+        chat_id = int(t.get("id") or 0)
+        if not chat_id:
+            continue
+        try:
+            await _send_entry(context, chat_id, entry)
+            sent += 1
+            if not t.get("ok", True):
+                t["ok"] = True
+        except (RetryAfter, TimedOut, NetworkError) as exc:
+            log.warning("post retry (%s): %r", chat_id, exc)
+            failed.append(f"{t.get('name') or chat_id}: شبكة")
+        except Exception as exc:  # noqa: BLE001
+            log.exception("post failed (%s)", chat_id)
+            text = str(exc)[:160]
+            failed.append(f"{t.get('name') or chat_id}: {text}")
+            if any(
+                k in text.lower()
+                for k in ("not enough rights", "chat not found", "bot was blocked", "not a member")
+            ):
+                t["ok"] = False
+
+    if sent == 0:
         STATE["errors"] += 1
         save_state()
-        return False
-    except Exception as exc:  # noqa: BLE001
-        log.exception("post failed")
-        STATE["errors"] += 1
-        save_state()
-        text = str(exc)[:200]
-        if "not enough rights" in text.lower() or "chat not found" in text.lower() or "bot was blocked" in text.lower():
-            STATE["running"] = False
-            save_state()
-            await context.bot.send_message(
-                OWNER_ID,
-                f"⛔️ <b>توقف النشر — مشكلة في الصلاحيات</b>\n{sep()}\n"
-                f"<code>{html.escape(text)}</code>\n\n"
-                "تأكد أن البوت <b>أدمن</b> بالقناة (صلاحية نشر رسائل).\n"
-                "وبعدها اضغط «▶️ تشغيل».",
-                parse_mode=ParseMode.HTML,
-                reply_markup=panel_kb(),
-            )
-        else:
-            await context.bot.send_message(
-                OWNER_ID,
-                f"⚠️ <b>فشل نشر منشور</b>\n<code>{html.escape(text)}</code>\n\n"
-                "غالباً انحذفت الرسالة الأصلية من محادتنا. أعد إضافتها.",
-                parse_mode=ParseMode.HTML,
-            )
+        await context.bot.send_message(
+            OWNER_ID,
+            f"⚠️ <b>ما نُشر المنشور بأي وجهة</b>\n{sep()}\n"
+            + "\n".join(f"• {html.escape(x)}" for x in failed[:6])
+            + "\n\nتأكد أن البوت <b>أدمن</b> بالوجهات.",
+            parse_mode=ParseMode.HTML,
+        )
         return False
 
     STATE["index"] = (idx + 1) % n if STATE["cycle"] else idx + 1
@@ -705,11 +827,12 @@ async def post_one(context: ContextTypes.DEFAULT_TYPE, manual: bool = False) -> 
     if not manual:
         STATE["next_at"] = time.time() + STATE["interval"] * 60
     save_state()
-    log.info("posted #%s (entry %s/%s)", STATE["posted"], idx + 1, n)
+    log.info("posted #%s (entry %s/%s) to %s targets", STATE["posted"], idx + 1, n, sent)
     if manual:
         await context.bot.send_message(
             OWNER_ID,
-            f"✅ انشره الآن للقناة (منشور {idx + 1}/{n}).\n⏳ التالي بعد {next_in()}.",
+            f"✅ انشره الآن (منشور {idx + 1}/{n}) ← {sent}/{len(targets)} وجهة.\n"
+            f"⏳ التالي بعد {next_in()}.",
             reply_markup=panel_kb(),
         )
     return True
@@ -719,7 +842,7 @@ async def scheduler(context: ContextTypes.DEFAULT_TYPE) -> None:
     while True:
         try:
             import_pending()
-            if STATE["running"] and STATE["target"] and STATE["posts"]:
+            if STATE["running"] and STATE["targets"] and STATE["posts"]:
                 now = time.time()
                 if not STATE["next_at"]:
                     STATE["next_at"] = now + STATE["interval"] * 60
@@ -769,27 +892,36 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _preview_next(context)
         await q.answer("أرسلت لك معاينة 👁", show_alert=False)
     elif action == "interval":
-        await q.edit_message_text(
+        await _safe_edit(
+            q,
             f"⏱ <b>المدة بين المنشورات</b>\n{sep()}\nاختر، أو أرسل <code>/interval 15</code>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=interval_kb(),
+            interval_kb(),
         )
     elif action == "setint" and len(parts) > 2 and parts[2].isdigit():
         set_interval(int(parts[2]))
-        await q.edit_message_text(
+        await _safe_edit(
+            q,
             f"✅ كل <b>{STATE['interval']} دقيقة</b> منشور.\n⏳ التالي: <b>{next_in()}</b>\n{sep()}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=panel_kb(),
+            panel_kb(),
         )
     elif action == "chat":
+        await _safe_edit(q, targets_text(), targets_kb())
+    elif action == "chatadd":
         PENDING["chat"] = True
-        await q.edit_message_text(
-            "📡 <b>ربط القناة</b>\n\n"
-            "أرسل الآن <code>@اسم_القناة</code> أو رابطها، أو <b>حوّل</b> رسالة منها.\n"
-            "لازم البوت يكون <b>أدمن</b> هناك.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="pb|panel")]]),
+        await _safe_edit(
+            q,
+            "📡 <b>إضافة وجهة</b>\n\n"
+            "• قناة: أرسل <code>@اسم_القناة</code> هنا.\n"
+            "• مجموعة: ضيف البوت جوّاها واكتب <code>/reg</code>.\n"
+            "• أو <b>حوّل</b> رسالة من القناة لهون.\n\n"
+            "⚠️ البوت لازم يكون <b>أدمن</b> حتى ينشر.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="pb|chat")]]),
         )
+    elif action == "noop":
+        return
+    elif action == "rmchat" and len(parts) > 2 and parts[2].isdigit():
+        remove_target(int(parts[2]))
+        await _safe_edit(q, targets_text(), targets_kb())
     elif action == "toggle":
         STATE["running"] = not STATE["running"]
         if STATE["running"]:
@@ -803,20 +935,17 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif action == "now":
         ok = await post_one(context, manual=True)
         if not ok:
-            await q.edit_message_text(
-                "⚠️ ما قدرت أنشر — تأكد من ربط القناة + وجود منشورات + صلاحية الأدمن.",
-                reply_markup=panel_kb(),
-            )
+            await q.answer("ما قدرت أنشر — شوف الوجهات والصلاحيات.", show_alert=True)
     elif action == "list":
         n = len(STATE["posts"])
-        await q.edit_message_text(
+        await _safe_edit(
+            q,
             f"🗂 <b>إدارة القائمة</b>\n{sep()}\n"
             f"العدد: <b>{n}</b> منشوراً\n"
             f"الموضع الحالي: <b>{min(STATE['index'] + 1, n) if n else 0}</b>\n"
             f"تم النشر: <b>{STATE['posted']}</b>\n{sep()}\n"
             "حذف الكل يحتاج تأكيد.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=list_kb(),
+            list_kb(),
         )
     elif action == "reset":
         STATE["index"] = 0
@@ -824,11 +953,11 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         save_state()
         await _edit_panel(q)
     elif action == "clear":
-        await q.edit_message_text(
+        await _safe_edit(
+            q,
             f"⚠️ <b>تأكيد</b>\n{sep()}\nسيتم حذف <b>{len(STATE['posts'])}</b> منشوراً من القائمة.\n"
             "الرسائل نفسها تبقى في المحادثة (بس البوت بينساها).",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(
+            InlineKeyboardMarkup(
                 [
                     [InlineKeyboardButton("🗑 نعم، احذف الكل", callback_data="pb|clear_yes")],
                     [InlineKeyboardButton("🔙 رجوع", callback_data="pb|list")],
@@ -843,7 +972,7 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         save_state()
         await _edit_panel(q)
     elif action == "stats":
-        await q.edit_message_text(stats_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+        await _safe_edit(q, stats_text(), panel_kb())
 
 
 def stats_text() -> str:
@@ -859,18 +988,37 @@ def stats_text() -> str:
         f"⏱ المدة: <b>{STATE['interval']} دقيقة</b> ({per_day} منشور/يوم)\n"
         f"🔁 الموضع: <b>{min(STATE['index'] + 1, n) if n else 0}/{n}</b>\n"
         f"🗓 دورة كاملة: <b>{days:.1f} يوم</b>\n"
-        f"📡 القناة: <b>{STATE.get('target_name') or 'غير محددة'}</b>"
+        f"{targets_line()}"
     )
 
 
-async def _edit_panel(q) -> None:
+async def _safe_edit(q, text: str, kb=None) -> None:
+    """يحاول تعديل النص، ولو الرسالة صورة يعدّل الكابشن، وإلا يبعت رسالة جديدة."""
     try:
-        await q.edit_message_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+        await q.edit_message_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True
+        )
+        return
     except BadRequest as exc:
-        if "not modified" not in str(exc).lower():
-            await q.message.reply_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+        if "not modified" in str(exc).lower():
+            return
     except Exception:
-        await q.message.reply_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+        pass
+    try:
+        await q.edit_message_caption(caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    except Exception:
+        pass
+    try:
+        await q.message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True
+        )
+    except Exception:
+        pass
+
+
+async def _edit_panel(q) -> None:
+    await _safe_edit(q, panel_text(), panel_kb())
 
 
 async def _preview_next(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -907,6 +1055,8 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("panel", cmd_panel))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("setchat", cmd_setchat))
+    app.add_handler(CommandHandler("reg", cmd_reg))
+    app.add_handler(CommandHandler("unreg", cmd_unreg))
     app.add_handler(CommandHandler("interval", cmd_interval))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("done", cmd_done))
@@ -922,8 +1072,8 @@ async def serve(app: Application) -> None:
     await app.start()
     await app.updater.start_polling(drop_pending_updates=False, bootstrap_retries=5)
     task = asyncio.get_running_loop().create_task(scheduler(app))
-    log.info("%s يعمل … posts=%s target=%s interval=%s",
-             BRAND, len(STATE["posts"]), STATE["target"], STATE["interval"])
+    log.info("%s يعمل … posts=%s targets=%s interval=%s",
+             BRAND, len(STATE["posts"]), len(STATE["targets"]), STATE["interval"])
     try:
         await asyncio.Event().wait()
     finally:
