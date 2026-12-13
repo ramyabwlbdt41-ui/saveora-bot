@@ -1,57 +1,77 @@
-"""Probe #4: does TLS impersonation (curl_cffi) beat the 429?"""
+"""Probe #5: Google Translate proxy + what allorigins really returns."""
+import json
+import re
 import sys
-import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 SHORT = "DgSLAxbIT7l"
-URL = f"https://www.instagram.com/reel/{SHORT}/"
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 def out(*a):
     print(*a, flush=True)
 
 
-def run(label, opts, tries=5, gap=2.0):
-    import yt_dlp
+def get(url, timeout=40):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")[:200]
+    except Exception as e:  # noqa: BLE001
+        return 0, f"{type(e).__name__}: {e}"[:200]
 
-    base = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 25, "cachedir": False}
-    base.update(opts)
-    ok = 0
-    for i in range(tries):
-        t0 = time.time()
-        try:
-            with yt_dlp.YoutubeDL(base) as ydl:
-                ydl.extract_info(URL, download=False)
-            ok += 1
-            out(f"  {label} #{i + 1} OK {time.time() - t0:.1f}s")
-        except Exception as e:  # noqa: BLE001
-            out(f"  {label} #{i + 1} FAIL {time.time() - t0:.1f}s: {str(e)[:90]}")
-        time.sleep(gap)
-    out(f"  -> {label}: {ok}/{tries}")
-    return ok
+
+def grab(body):
+    txt = body.replace("\\u0026", "&").replace("\\/", "/")
+    for pat in (
+        r'"video_versions":\[\{[^{}]*?"url":"(https:[^"]+?)"',
+        r'"video_url":"(https:[^"]+?)"',
+        r'<meta property="og:video" content="(https:[^"]+?)"',
+        r'"playable_url":"(https:[^"]+?)"',
+    ):
+        m = re.search(pat, txt)
+        if m:
+            return m.group(1)[:220]
+    return None
 
 
 def main():
-    import yt_dlp
+    tests = {
+        "translate HTML reel": f"https://www-instagram-com.translate.goog/reel/{SHORT}/?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en",
+        "translate JSON reel": f"https://www-instagram-com.translate.goog/reel/{SHORT}/?__a=1&__d=dis&_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en",
+        "translate HTML p": f"https://www-instagram-com.translate.goog/p/{SHORT}/?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en",
+        "allorigins JSON": "https://api.allorigins.win/raw?url=" + urllib.parse.quote(
+            f"https://www.instagram.com/p/{SHORT}/?__a=1&__d=dis", safe=""),
+    }
+    found = None
+    for name, url in tests.items():
+        code, body = get(url)
+        v = grab(body)
+        out(f"{name}: HTTP {code} len={len(body)} video={'YES' if v else 'no'}")
+        if code == 200 and len(body) < 3000:
+            out("   body:", body[:400].replace("\n", " "))
+        if v:
+            out("   url:", v)
+            found = found or v
 
-    out("yt-dlp", yt_dlp.version.__version__)
-    try:
-        import curl_cffi  # noqa: F401
-
-        out("curl_cffi", curl_cffi.__version__)
-        has_cffi = True
-    except Exception as e:  # noqa: BLE001
-        out("curl_cffi missing:", e)
-        has_cffi = False
-
-    out("\n== A. plain ==")
-    run("plain", {}, 4, 2)
-
-    if has_cffi:
-        out("\n== B. impersonate chrome ==")
-        run("chrome", {"impersonate": "chrome"}, 4, 2)
-
-        out("\n== C. impersonate safari, 3s gap ==")
-        run("safari", {"impersonate": "safari"}, 3, 3)
+    out("\n== CDN download from runner ==")
+    if found:
+        req = urllib.request.Request(found, headers={"User-Agent": UA, "Range": "bytes=0-262143"})
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                data = r.read()
+            out(f"  OK bytes={len(data)} type={r.headers.get('Content-Type')}")
+        except Exception as e:  # noqa: BLE001
+            out(f"  FAIL: {type(e).__name__}: {e}")
+    else:
+        out("  nothing to download")
 
     out("\n== done ==")
 
