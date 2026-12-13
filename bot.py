@@ -11,6 +11,7 @@ yt-dlp يدعم ~1800 موقع · ffmpeg للدمج والمعالجة
 from __future__ import annotations
 
 import asyncio
+import copy
 import html
 import http.server
 import importlib.util
@@ -286,6 +287,20 @@ def progress_bar(pct: float, width: int = 12) -> str:
     pct = max(0.0, min(100.0, pct))
     filled = int(pct / 100 * width)
     return "█" * filled + "░" * (width - filled)
+
+
+async def _slow_hint(status, after: float = 14) -> None:
+    """بعد 14 ثانية من الانتظار: طمّن المستخدم إن البوت لسا عم يحاول."""
+    try:
+        await asyncio.sleep(after)
+        await status.edit_text(
+            "⏳ <b>الموقع بطيء…</b>\nعم نعيد المحاولة تلقائياً — لا تكرر الإرسال.",
+            parse_mode="HTML",
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def is_allowed(user_id: int) -> bool:
@@ -1147,40 +1162,54 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "no_warnings": True,
             "skip_download": True,
             "noplaylist": True,
-            "socket_timeout": 25,
+            "socket_timeout": 20,
             "cachedir": False,
         }
         opts.update(cookie_opts())
         last: Exception | None = None
-        for attempt in range(3):
+        # إنستغرام/تيك توك بيرجعوا 429 بشكل متقطّع من سيرفرات جيت هاب —
+        # نعيد المحاولة على مدى ~50 ثانية قبل ما نستسلم.
+        delays = (0, 2, 5, 9, 14, 20)
+        for attempt, delay in enumerate(delays):
+            if delay:
+                time.sleep(delay)
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     return ydl.extract_info(url, download=False) or {}
             except Exception as exc:  # noqa: BLE001
                 last = exc
-                if attempt == 2 or not is_transient(exc):
+                if attempt == len(delays) - 1 or not is_transient(exc):
                     raise
-                log.warning("probe retry %s after %r", attempt + 1, exc)
-                time.sleep(2 + attempt * 5)
+                log.warning("probe retry %s/%s after %r", attempt + 1, len(delays) - 1, exc)
         raise last  # pragma: no cover
 
+    task = loop.run_in_executor(None, probe)
+    hint = asyncio.create_task(_slow_hint(status, 14))
     try:
-        info = await asyncio.wait_for(loop.run_in_executor(None, probe), timeout=90)
+        info = await asyncio.wait_for(task, timeout=150)
     except asyncio.TimeoutError:
         await status.edit_text("⌛️ الرابط لم يستجب. جرّب مرة أخرى.")
         return
     except Exception as exc:  # noqa: BLE001
-        hint = (
+        tip = (
             "\n\n<i>الموقع حظر الطلبات مؤقتاً (429) — أعد إرسال الرابط بعد نصف دقيقة.</i>"
             if is_transient(exc)
             else ""
         )
         await status.edit_text(
             "❌ <b>تعذّر قراءة الرابط</b>\n\n"
-            f"<code>{html.escape(str(exc)[:280])}</code>{hint}",
+            f"<code>{html.escape(str(exc)[:280])}</code>{tip}",
             parse_mode="HTML",
         )
         return
+    finally:
+        hint.cancel()
+        try:
+            await hint
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
 
     duration = int(info.get("duration") or 0)
     if duration and duration > MAX_DURATION_MIN * 60:
@@ -1191,8 +1220,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     quality = choose_quality(info)
     is_youtube = "youtube" in str(info.get("extractor_key") or info.get("extractor") or "").lower()
+    extractor = str(info.get("extractor_key") or info.get("extractor") or "").lower()
+    reuse = info if "instagram" in extractor else None
     await download_and_send(
-        context, msg.chat_id, status, url, quality, user.id, progressive_first=not is_youtube
+        context, msg.chat_id, status, url, quality, user.id,
+        progressive_first=not is_youtube, probe_info=reuse,
     )
 
 
@@ -1209,6 +1241,7 @@ async def download_and_send(
     user_id: int,
     edit: bool = False,
     progressive_first: bool = True,
+    probe_info: dict[str, Any] | None = None,
 ) -> None:
     async with SEMAPHORE:
         for idx, q in enumerate(fallback_chain(quality)):
@@ -1229,19 +1262,23 @@ async def download_and_send(
                     p["pct"] = 100.0
                     p["status"] = "دمج ومعالجة"
 
-            def work(qq: str = q, od: Path = outdir) -> dict[str, Any]:
+            def work(qq: str = q, od: Path = outdir, src: dict[str, Any] | None = probe_info) -> dict[str, Any]:
                 opts = build_ydl_opts(qq, od, hook, progressive_first=progressive_first)
                 last: Exception | None = None
-                for attempt in range(2):
+                for attempt in range(3):
+                    if attempt:
+                        time.sleep(2 + attempt * 3)
                     try:
                         with yt_dlp.YoutubeDL(opts) as ydl:
+                            if src:
+                                # نعيد استخدام نتيجة الجلب — طلب واحد أقل ⇒ حظر أقل
+                                return ydl.process_ie_result(copy.deepcopy(src), download=True) or {}
                             return ydl.extract_info(url, download=True) or {}
                     except Exception as exc:  # noqa: BLE001
                         last = exc
-                        if attempt == 1 or not is_transient(exc):
+                        if attempt == 2 or not is_transient(exc):
                             raise
                         log.warning("download retry %s after %r", attempt + 1, exc)
-                        time.sleep(4)
                 raise last  # pragma: no cover
 
             task = loop.run_in_executor(None, work)
