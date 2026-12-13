@@ -1,0 +1,18 @@
+== A. plain yt-dlp (1 request, fresh IP) ==
+  plain: OK 1.3s id=DgSLAxbIT7l formats=[('dash-2185059512886865a', 'm4a'), ('1', 'mp4'), ('2', 'mp4'), ('3', 'mp4')]
+
+== B. yt-dlp with impersonate (needs curl_cffi) ==
+  curl_cffi: 0.17.1
+  impersonate chrome: FAIL 0.0s AssertionError: 
+
+== C. plain page html ==
+  HTTP 200 len=618984 og:video=False scontent=0 video_url=0 login=False
+  og:video: None
+
+== D. embed captioned ==
+  HTTP 200 len=619011 scontent=0 contextJSON=0 shortcode_media=0 video_url=0 video_tag=0
+
+== E. one more plain yt-dlp after 25s ==
+  plain-2: OK 0.7s id=DgSLAxbIT7l formats=[('dash-2185059512886865a', 'm4a'), ('1', 'mp4'), ('2', 'mp4'), ('3', 'mp4')]
+
+== done ==
