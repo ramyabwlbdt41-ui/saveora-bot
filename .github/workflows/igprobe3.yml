@@ -1,0 +1,51 @@
+name: igprobe3
+
+on:
+  push:
+    paths:
+      - ".trigger-probe3"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -q "yt-dlp>=2024.11.18" curl_cffi
+      - name: Probe
+        run: |
+          python -u igprobe3.py > igprobe3.out 2>&1 || true
+          cat igprobe3.out
+      - name: Upload results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+          tok = os.environ["GH_TOKEN"]; repo = os.environ["GITHUB_REPOSITORY"]
+          body = open("igprobe3.out", "rb").read()
+          def api(p, method="GET", payload=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}{p}", data=data, method=method,
+                  headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+                           "User-Agent": "probe", "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      b = r.read(); return json.loads(b) if b else {}
+              except urllib.error.HTTPError as e:
+                  return {"_error": e.code, "_body": e.read().decode()[:200]}
+          cur = api("/contents/igprobe3.out")
+          payload = {"message": "igprobe3 results", "content": base64.b64encode(body).decode()}
+          if isinstance(cur, dict) and cur.get("sha"):
+              payload["sha"] = cur["sha"]
+          print(api("/contents/igprobe3.out", "PUT", payload))
+          PY
