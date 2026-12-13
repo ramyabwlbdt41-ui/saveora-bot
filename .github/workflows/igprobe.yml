@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install yt-dlp
-        run: pip install -q "yt-dlp>=2024.11.18"
+        run: pip install -q "yt-dlp>=2024.11.18" curl_cffi
       - name: Probe
         run: |
           python -u igprobe.py > igprobe.out 2>&1 || true
