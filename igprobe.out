@@ -1,0 +1,23 @@
+yt-dlp 2026.12.12
+
+== A. 5 attempts from this runner ==
+ERROR: [Instagram] DgSLAxbIT7l: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)
+  #1 FAIL: ERROR: [Instagram] DgSLAxbIT7l: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTP
+ERROR: [Instagram] DgSLAxbIT7l: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)
+  #2 FAIL: ERROR: [Instagram] DgSLAxbIT7l: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTP
+  #3 OK
+  #4 OK
+ERROR: [Instagram] DgSLAxbIT7l: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in. If it is not, then use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Otherwise, if the post is accessible in browser without being logged-in, please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
+  #5 FAIL: ERROR: [Instagram] DgSLAxbIT7l: Instagram sent an empty media response. Check if this post is accessible in yo
+  -> 2/5
+
+== B. proxies ==
+  allorigins: HTTP 200 len=20445 video=no 
+  codetabs: HTTP 521 len=200 video=no 
+  jina: HTTP 200 len=334 video=no 
+  allorigins-embed: HTTP 200 len=238669 video=no 
+
+== C. direct CDN check ==
+  no url to test
+
+== done ==
