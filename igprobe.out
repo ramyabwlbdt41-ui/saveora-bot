@@ -1,24 +1,9 @@
-yt-dlp 2026.12.12
-curl_cffi 0.17.1
+translate HTML reel: HTTP 200 len=624198 video=no
+translate JSON reel: HTTP 404 len=200 video=no
+translate HTML p: HTTP 200 len=624289 video=no
+allorigins JSON: HTTP 522 len=200 video=no
 
-== A. plain ==
-  plain #1 OK 1.4s
-  plain #2 OK 0.9s
-  plain #3 OK 0.9s
-  plain #4 OK 0.9s
-  -> plain: 4/4
-
-== B. impersonate chrome ==
-  chrome #1 FAIL 0.0s: 
-  chrome #2 FAIL 0.0s: 
-  chrome #3 FAIL 0.0s: 
-  chrome #4 FAIL 0.0s: 
-  -> chrome: 0/4
-
-== C. impersonate safari, 3s gap ==
-  safari #1 FAIL 0.0s: 
-  safari #2 FAIL 0.0s: 
-  safari #3 FAIL 0.0s: 
-  -> safari: 0/3
+== CDN download from runner ==
+  nothing to download
 
 == done ==
