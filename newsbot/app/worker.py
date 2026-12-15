@@ -356,6 +356,10 @@ class NewsBot:
         text = (message.get("text") or "").strip()
         if not chat_id or not user_id or not text:
             return
+        # Channel direct-message chats require a topic id when replying and
+        # are not used for bot control; only handle private chats with the bot.
+        if chat.get("type") != "private":
+            return
 
         if not self.config.admin_ids and not self.db.list_admins():
             if self.config.claim_code:
