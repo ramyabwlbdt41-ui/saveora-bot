@@ -33,7 +33,17 @@ USER_TEMPLATE = """أعد صياغة الخبر التالي مع الحفاظ �
 {text}
 """
 
+STRICT_NOTE = (
+    "\n\nمهم جدًا: أعد صياغة النص كاملًا جملة بجملة دون اختصار أو حذف أي تفصيل، "
+    "وحافظ على طول النص قريبًا من الأصل."
+)
+
 QUOTE_RE = re.compile(r'["“”«»](.{3,160}?)["“”«»]')
+
+
+def _user_prompt(text: str, strict: bool = False) -> str:
+    prompt = USER_TEMPLATE.format(text=text)
+    return prompt + STRICT_NOTE if strict else prompt
 
 
 class RewriteError(RuntimeError):
@@ -59,6 +69,9 @@ class Rewriter:
     def __init__(self, config: Config):
         self.config = config
         self.providers = self._build_providers()
+        self.keyless = "pollinations" in self.providers and not (
+            self.config.gemini_api_key or self.config.groq_api_key
+        )
         self._cooldown_until = 0.0
 
     def _build_providers(self) -> list[str]:
@@ -84,9 +97,7 @@ class Rewriter:
         if not original:
             return RewriteResult(text="", status="empty")
 
-        keyless = "pollinations" in self.providers and not (
-            self.config.gemini_api_key or self.config.groq_api_key
-        )
+        keyless = self.keyless
         if allow_defer and keyless:
             wait = self._cooldown_until - time.monotonic()
             if wait > 0:
@@ -99,33 +110,50 @@ class Rewriter:
         errors: list[str] = []
         saw_rate_limit = 0
         for provider in self.providers:
-            try:
-                if provider == "gemini":
-                    candidate = self._call_gemini(original)
-                elif provider == "groq":
-                    candidate = self._call_groq(original)
-                elif provider == "pollinations":
-                    candidate = self._call_pollinations(original)
-                else:
-                    continue
-                candidate = strip_source_signature(
-                    self._clean_output(candidate), self.config.seed_channels
-                )
-                ok, reason = self._validate(original, candidate)
-                if ok:
-                    return RewriteResult(candidate, "ok", provider)
-                errors.append(f"{provider}: {reason}")
-                log.warning("Rewrite rejected by %s: %s", provider, reason)
-            except RateLimited as exc:
-                saw_rate_limit = max(saw_rate_limit, exc.retry_after)
-                errors.append(f"{provider}: {exc}")
-                log.info("Rewrite provider %s busy: %s", provider, exc)
-            except Exception as exc:  # noqa: BLE001 - provider failure must not stop the queue
-                errors.append(f"{provider}: {exc}")
-                log.warning("Rewrite provider %s failed: %s", provider, exc)
+            # Gemini/Groq get one normal attempt plus one stricter retry with
+            # backoff, handling transient errors and outputs that dropped details.
+            attempts = 2 if provider in {"gemini", "groq"} else 1
+            for attempt in range(attempts):
+                strict = attempt > 0
+                try:
+                    if provider == "gemini":
+                        candidate = self._call_gemini(original, strict=strict)
+                    elif provider == "groq":
+                        candidate = self._call_groq(original, strict=strict)
+                    elif provider == "pollinations":
+                        candidate = self._call_pollinations(original, strict=strict)
+                    else:
+                        break
+                    candidate = strip_source_signature(
+                        self._clean_output(candidate), self.config.seed_channels
+                    )
+                    ok, reason = self._validate(original, candidate)
+                    if ok:
+                        return RewriteResult(candidate, "ok", provider)
+                    errors.append(f"{provider}: {reason}")
+                    log.warning("Rewrite rejected by %s: %s", provider, reason)
+                    if attempt + 1 < attempts:
+                        log.info("Retrying %s rewrite once with stricter prompt", provider)
+                        time.sleep(1)
+                        continue
+                    break
+                except RateLimited as exc:
+                    saw_rate_limit = max(saw_rate_limit, exc.retry_after)
+                    errors.append(f"{provider}: {exc}")
+                    log.info("Rewrite provider %s busy: %s", provider, exc)
+                    break
+                except Exception as exc:  # noqa: BLE001 - provider failure must not stop the queue
+                    errors.append(f"{provider}: {exc}")
+                    log.warning("Rewrite provider %s failed: %s", provider, exc)
+                    if attempt + 1 < attempts:
+                        log.info("Retrying %s rewrite once", provider)
+                        time.sleep(1.5)
+                        continue
+                    break
 
-        # Better to wait for the free slot than publish a copy-pasted text.
-        if allow_defer and keyless and saw_rate_limit:
+        # Better to wait briefly for the free provider than publish copy-pasted
+        # text; the worker falls back to the template after 3 waits.
+        if allow_defer and saw_rate_limit and "pollinations" in self.providers:
             return RewriteResult(
                 "", "deferred", "pollinations", "rate limited", saw_rate_limit
             )
@@ -199,7 +227,7 @@ class Rewriter:
 
         return True, ""
 
-    def _call_gemini(self, text: str) -> str:
+    def _call_gemini(self, text: str, *, strict: bool = False) -> str:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.config.gemini_model}:generateContent"
@@ -208,7 +236,13 @@ class Rewriter:
             "contents": [
                 {
                     "role": "user",
-                    "parts": [{"text": SYSTEM_PROMPT + "\n\n" + USER_TEMPLATE.format(text=text)}],
+                    "parts": [
+                        {
+                            "text": SYSTEM_PROMPT
+                            + "\n\n"
+                            + _user_prompt(text, strict)
+                        }
+                    ],
                 }
             ],
             "generationConfig": {
@@ -235,12 +269,12 @@ class Rewriter:
             raise RewriteError("Gemini returned empty text")
         return output
 
-    def _call_groq(self, text: str) -> str:
+    def _call_groq(self, text: str, *, strict: bool = False) -> str:
         payload = {
             "model": self.config.groq_model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": USER_TEMPLATE.format(text=text)},
+                {"role": "user", "content": _user_prompt(text, strict)},
             ],
             "temperature": 0.25,
             "max_tokens": 2048,
@@ -262,7 +296,7 @@ class Rewriter:
             raise RewriteError(f"Groq returned no choices: {json.dumps(data)[:300]}")
         return (choices[0].get("message", {}).get("content") or "").strip()
 
-    def _call_pollinations(self, text: str) -> str:
+    def _call_pollinations(self, text: str, *, strict: bool = False) -> str:
         # Free public endpoint: one request every ~45s per IP.
         now = time.monotonic()
         wait = self._cooldown_until - now
@@ -273,7 +307,7 @@ class Rewriter:
             "model": self.config.pollinations_model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": USER_TEMPLATE.format(text=text)},
+                {"role": "user", "content": _user_prompt(text, strict)},
             ],
             "temperature": 0.3,
             "max_tokens": 2048,
@@ -294,16 +328,19 @@ class Rewriter:
         match = re.search(r"retry after\s+(\d+)\s*s", body, re.IGNORECASE)
         if match:
             retry_seconds = max(1, int(match.group(1)))
-        self._cooldown_until = time.monotonic() + retry_seconds
 
         if response.status_code >= 400:
             if response.status_code in {402, 429}:
+                self._cooldown_until = time.monotonic() + retry_seconds
                 raise RateLimited(
                     f"Pollinations busy (HTTP {response.status_code})", retry_seconds
                 )
+            # Do not start a local cooldown on configuration/upstream errors:
+            # otherwise every following story would be needlessly deferred.
             raise RewriteError(
                 f"Pollinations HTTP {response.status_code}: {body[:200]}"
             )
+        self._cooldown_until = time.monotonic() + retry_seconds
         data = response.json()
         choices = data.get("choices") or []
         if not choices:
