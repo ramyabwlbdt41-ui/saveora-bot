@@ -104,6 +104,17 @@ python -m app.main
 
 ## النشر على سيرفر 24/7
 
+### GitHub Actions (نفس طريقة بوت الفيديوهات)
+
+الملف `deploy/newsbot.yml` (يوضع في المستودع على `.github/workflows/newsbot.yml`) يشغّل البوت على GitHub Actions لمدة ~6 ساعات متواصلة، ثم يعيد جدولة نفسه تلقائيًا، مع نسخة احتياطية كل 30 دقيقة.
+
+- الكود يعمل من مجلد `newsbot/` في المستودع.
+- حالة البوت (الطابور + الأدمن + القنوات) تُحفظ في `newsbot/data` عبر GitHub Actions Cache.
+- الأسرار المطلوبة في إعدادات المستودع (Settings → Secrets and variables → Actions):
+  - `NEWS_BOT_TOKEN` — توكن البوت (إلزامي).
+  - `NEWS_GEMINI_API_KEY` — مفتاح Gemini (اختياري، ويستخدم `AI_KEY` كبديل تلقائي).
+- الأدمن مضبوط في سير العمل: `ADMIN_IDS = 1732018269`.
+
 ### Windows (NSSM — الأفضل)
 
 ```powershell
