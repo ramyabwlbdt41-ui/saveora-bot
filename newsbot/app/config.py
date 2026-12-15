@@ -85,7 +85,7 @@ class Config:
     gemini_model: str = "gemini-3.5-flash"
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
-    pollinations_model: str = "openai"
+    pollinations_model: str = "openai-fast"
     pollinations_min_interval: int = 45
 
     claim_code: str = ""
@@ -135,7 +135,7 @@ def load_config() -> Config:
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip(),
         groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
         groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
-        pollinations_model=os.getenv("POLLINATIONS_MODEL", "openai").strip(),
+        pollinations_model=os.getenv("POLLINATIONS_MODEL", "openai-fast").strip(),
         pollinations_min_interval=max(
             10, _env_int("POLLINATIONS_MIN_INTERVAL", 45)
         ),
