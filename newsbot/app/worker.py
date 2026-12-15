@@ -97,7 +97,11 @@ class NewsBot:
         while True:
             try:
                 self.process_updates()
-            except Exception:  # noqa: BLE001 - keep polling through network errors
+            except TelegramError as exc:
+                # Transient network resets happen on GitHub runners; retry quietly.
+                log.warning("Update polling interrupted: %s", exc)
+                time.sleep(2)
+            except Exception:  # noqa: BLE001 - keep polling through any error
                 log.exception("Unhandled error in process_updates")
                 time.sleep(2)
 
@@ -257,16 +261,27 @@ class NewsBot:
         if self.db.kv_get("paused") == "1":
             return
 
-        due = self.db.get_due_posts(now_iso(), limit=5)
-        for post in due:
-            if post.get("duplicate_of"):
-                self.db.set_duplicate(post["id"], int(post["duplicate_of"]))
-                continue
+        # Strict FIFO: always process the earliest pending story first. If it
+        # is still in the dedupe grace window or waiting for a retry, stop and
+        # wait for it instead of letting newer posts overtake it.
+        for _ in range(10):
+            if self.db.kv_get("paused") == "1":
+                return
+            post = self.db.get_next_pending_post()
+            if not post:
+                return
+            now = now_iso()
+            if (post.get("publish_after") or "") > now:
+                return
+            next_attempt = post.get("next_attempt_at")
+            if next_attempt and next_attempt > now:
+                return
 
             if post.get("rewrite") is None:
                 waits = int(post.get("rewrite_waits") or 0)
+                max_waits = 3 if getattr(self.rewriter, "keyless", True) else 1
                 result = self.rewriter.rewrite(
-                    post.get("text") or "", allow_defer=waits < 3
+                    post.get("text") or "", allow_defer=waits < max_waits
                 )
                 if result.status == "deferred":
                     delay = max(1, int(result.retry_after or 30))
@@ -279,7 +294,7 @@ class NewsBot:
                         post["message_id"],
                         delay,
                     )
-                    continue
+                    return
                 self.db.set_rewrite(post["id"], result.text, result.status)
                 post["rewrite"] = result.text
                 post["rewrite_status"] = result.status
@@ -310,8 +325,10 @@ class NewsBot:
                 )
             except TelegramError as exc:
                 self.handle_publish_error(post, exc)
+                return
             except Exception as exc:  # noqa: BLE001
                 self.handle_publish_error(post, exc)
+                return
 
     def handle_publish_error(self, post: dict[str, Any], exc: Exception) -> None:
         attempts = int(post.get("attempts") or 0) + 1
@@ -418,6 +435,7 @@ class NewsBot:
 
         command, _, argument = text.partition(" ")
         command = command.split("@", 1)[0].lower()
+        log.info("Command %s from %s", command, user_id)
 
         if command == "/start":
             self.send_main_menu(chat_id)
@@ -436,9 +454,11 @@ class NewsBot:
             self.send_status(chat_id)
         elif command == "/pause":
             self.db.kv_set("paused", "1")
+            log.info("Publishing paused by %s", user_id)
             self.api.send_message(chat_id, "⏸ تم إيقاف النشر مؤقتًا. الرسائل تُخزن وتنتظر.")
         elif command == "/resume":
             self.db.kv_delete("paused")
+            log.info("Publishing resumed by %s", user_id)
             self.api.send_message(chat_id, "▶️ تم تشغيل النشر من جديد.")
         elif command == "/test":
             self.send_test_post(chat_id)
@@ -494,6 +514,7 @@ class NewsBot:
                 log.warning("Could not answer callback query: %s", exc)
         if not chat_id or not user_id:
             return
+        log.info("Callback %s from %s", data, user_id)
         if not self.is_admin(user_id):
             self.api.send_message(chat_id, "غير مصرح.")
             return
@@ -516,9 +537,11 @@ class NewsBot:
             self.send_test_post(chat_id)
         elif data == "pause":
             self.db.kv_set("paused", "1")
+            log.info("Publishing paused by %s", user_id)
             self.api.send_message(chat_id, "⏸ تم إيقاف النشر مؤقتًا.")
         elif data == "resume":
             self.db.kv_delete("paused")
+            log.info("Publishing resumed by %s", user_id)
             self.api.send_message(chat_id, "▶️ تم تشغيل النشر.")
         elif data == "menu":
             self.send_main_menu(chat_id)
