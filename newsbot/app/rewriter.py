@@ -221,7 +221,7 @@ class Rewriter:
             url,
             params={"key": self.config.gemini_api_key},
             json=payload,
-            timeout=75,
+            timeout=35,
         )
         if response.status_code >= 400:
             raise RewriteError(f"Gemini HTTP {response.status_code}: {response.text[:300]}")
