@@ -1,0 +1,650 @@
+from __future__ import annotations
+
+import json
+import logging
+import time
+from datetime import timedelta
+from typing import Any
+
+from .config import Config, parse_usernames
+from .db import Database, iso, now_iso, utcnow
+from .dedupe import choose_best, is_better, normalize_for_match, similarity
+from .parser import (
+    ParsedPost,
+    PreviewError,
+    bootstrap_channel,
+    fetch_posts,
+    validate_channel,
+)
+from .publisher import Publisher
+from .rewriter import Rewriter
+from .sanitize import strip_source_signature
+from .telegram import TelegramAPI, TelegramError
+
+log = logging.getLogger(__name__)
+
+
+class NewsBot:
+    def __init__(self, config: Config):
+        self.config = config
+        self.db = Database(config.db_path)
+        self.api = TelegramAPI(config.bot_token)
+        self.rewriter = Rewriter(config)
+        self.publisher = Publisher(config, self.api)
+        self.pending_state: dict[int, str] = {}
+        self.next_fetch: dict[str, float] = {}
+        self.last_alert: dict[str, float] = {}
+
+    # ------------------------------------------------------------------- startup
+    def run(self) -> None:
+        self.db.initialize()
+        self.db.seed_channels(self.config.seed_channels)
+
+        me = self.api.get_me()
+        log.info("Bot started: @%s (%s)", me.get("username"), me.get("id"))
+
+        chat = self.api.get_chat(self.config.target_channel)
+        member = self.api.get_chat_member(self.config.target_channel, int(me["id"]))
+        log.info(
+            "Target: %s (%s), bot status=%s, can_post=%s",
+            chat.get("title"),
+            chat.get("username"),
+            member.get("status"),
+            member.get("can_post_messages"),
+        )
+        if member.get("status") != "administrator" or not member.get("can_post_messages"):
+            log.warning("Bot may not be able to post to the target channel")
+
+        self.bootstrap_channels()
+        log.info(
+            "Running. dry_run=%s channels=%d rewrite_providers=%s",
+            self.config.dry_run,
+            len(self.db.list_channels(enabled_only=True)),
+            self.rewriter.providers or ["template"],
+        )
+
+        try:
+            while True:
+                self._safe(self.process_updates, "process_updates")
+                self._safe(self.fetch_due_channels, "fetch_due_channels")
+                self._safe(self.process_due_posts, "process_due_posts")
+                time.sleep(1)
+        except KeyboardInterrupt:
+            log.info("Stopping on KeyboardInterrupt")
+        finally:
+            self.db.close()
+
+    def _safe(self, func: Any, name: str) -> None:
+        try:
+            func()
+        except Exception:  # noqa: BLE001 - the service must keep running
+            log.exception("Unhandled error in %s", name)
+
+    def bootstrap_channels(self) -> None:
+        for channel in self.db.list_channels(enabled_only=True):
+            username = channel["username"]
+            if int(channel["last_seen_id"] or 0) > 0:
+                self.next_fetch[username] = time.monotonic() + self.config.poll_interval_seconds
+                continue
+            try:
+                latest, title, _ = bootstrap_channel(username)
+                self.db.update_channel(
+                    username,
+                    title=title,
+                    last_seen_id=latest,
+                    last_fetch_at=now_iso(),
+                    clear_error=True,
+                )
+                log.info("Bootstrapped %s at message %s (%s)", username, latest, title)
+            except Exception as exc:  # noqa: BLE001
+                self.db.update_channel(username, last_error=str(exc))
+                log.warning("Could not bootstrap %s: %s", username, exc)
+            self.next_fetch[username] = time.monotonic() + self.config.poll_interval_seconds
+
+    # ------------------------------------------------------------------ fetching
+    def fetch_due_channels(self) -> None:
+        monotonic_now = time.monotonic()
+        for channel in self.db.list_channels(enabled_only=True):
+            username = channel["username"]
+            if monotonic_now < self.next_fetch.get(username, 0):
+                continue
+            self.next_fetch[username] = monotonic_now + self.config.poll_interval_seconds
+            last_seen = int(channel["last_seen_id"] or 0)
+            if last_seen <= 0:
+                try:
+                    latest, title, _ = bootstrap_channel(username)
+                    self.db.update_channel(
+                        username,
+                        title=title,
+                        last_seen_id=latest,
+                        last_fetch_at=now_iso(),
+                        clear_error=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self.db.update_channel(username, last_error=str(exc))
+                    log.warning("Bootstrap failed for %s: %s", username, exc)
+                continue
+
+            try:
+                posts, latest_id = fetch_posts(
+                    username,
+                    last_seen,
+                    max_pages=self.config.fetch_max_pages,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.db.update_channel(username, last_error=str(exc), last_fetch_at=now_iso())
+                log.warning("Fetch failed for %s: %s", username, exc)
+                continue
+
+            for post in posts:
+                try:
+                    self.store_post(post, channel)
+                except Exception:  # noqa: BLE001 - one bad post must not stop the others
+                    log.exception(
+                        "Could not store %s/%s", post.channel, post.message_id
+                    )
+
+            self.db.update_channel(
+                username,
+                last_seen_id=latest_id or last_seen,
+                last_fetch_at=now_iso(),
+                clear_error=True,
+            )
+            if posts:
+                log.info("Fetched %d new post(s) from %s", len(posts), username)
+
+    def channel_names(self) -> set[str]:
+        return {c["username"] for c in self.db.list_channels()}
+
+    def store_post(self, post: ParsedPost, channel: dict[str, Any]) -> None:
+        publish_after = iso(
+            utcnow() + timedelta(seconds=self.config.publish_grace_seconds)
+        )
+        text = strip_source_signature(post.text, self.channel_names())
+        post_id = self.db.insert_post(
+            channel=post.channel,
+            message_id=post.message_id,
+            event_time=post.event_time,
+            text=text,
+            media=post.media,
+            url=post.url,
+            normalized=normalize_for_match(text),
+            publish_after=publish_after,
+        )
+        if post_id is None:
+            return
+        log.info("Stored %s/%s id=%s", post.channel, post.message_id, post_id)
+        self.dedupe_post(post_id)
+
+    def dedupe_post(self, post_id: int) -> None:
+        post = self.db.get_post(post_id)
+        if not post:
+            return
+        if len((post.get("text") or "").strip()) < 20:
+            return
+
+        since = iso(utcnow() - timedelta(hours=self.config.dedup_window_hours))
+        recent = self.db.get_recent_posts(since, exclude_id=post_id)
+        priorities = {
+            c["username"]: int(c["priority"] or 0)
+            for c in self.db.list_channels()
+        }
+        post["priority"] = priorities.get(post["channel"], 0)
+
+        matches: list[dict[str, Any]] = []
+        for candidate in recent:
+            score = similarity(post["text"], candidate["text"])
+            if score >= self.config.dedup_threshold:
+                matches.append(candidate)
+
+        if not matches:
+            return
+
+        leaders: dict[int, dict[str, Any]] = {}
+        for candidate in matches:
+            leader_id = int(candidate["duplicate_of"] or candidate["id"])
+            leader = self.db.get_post(leader_id)
+            if not leader:
+                continue
+            leader["priority"] = priorities.get(leader["channel"], 0)
+            leaders[leader_id] = leader
+
+        if not leaders:
+            return
+
+        best = choose_best(list(leaders.values()))
+        if not best:
+            return
+
+        if best.get("status") != "sent" and is_better(post, best):
+            self.db.promote_leader(post_id, best["id"])
+            log.info(
+                "New post %s replaced duplicate leader %s", post_id, best["id"]
+            )
+        else:
+            self.db.set_duplicate(post_id, best["id"])
+            log.info("Post %s marked duplicate of %s", post_id, best["id"])
+
+    # ----------------------------------------------------------------- publishing
+    def process_due_posts(self) -> None:
+        if self.db.kv_get("paused") == "1":
+            return
+
+        due = self.db.get_due_posts(now_iso(), limit=5)
+        for post in due:
+            if post.get("duplicate_of"):
+                self.db.set_duplicate(post["id"], int(post["duplicate_of"]))
+                continue
+
+            if post.get("rewrite") is None:
+                waits = int(post.get("rewrite_waits") or 0)
+                result = self.rewriter.rewrite(
+                    post.get("text") or "", allow_defer=waits < 3
+                )
+                if result.status == "deferred":
+                    delay = max(1, int(result.retry_after or 30))
+                    self.db.defer_post(
+                        post["id"], iso(utcnow() + timedelta(seconds=delay))
+                    )
+                    log.info(
+                        "Deferred %s/%s for %ds (free rewrite slot busy)",
+                        post["channel"],
+                        post["message_id"],
+                        delay,
+                    )
+                    continue
+                self.db.set_rewrite(post["id"], result.text, result.status)
+                post["rewrite"] = result.text
+                post["rewrite_status"] = result.status
+                if result.status != "ok":
+                    log.warning(
+                        "Rewrite fallback for %s/%s: %s",
+                        post["channel"],
+                        post["message_id"],
+                        result.status,
+                    )
+
+            if post.get("rewrite"):
+                cleaned = strip_source_signature(post["rewrite"], self.channel_names())
+                if cleaned != post["rewrite"]:
+                    self.db.set_rewrite(
+                        post["id"], cleaned, post.get("rewrite_status") or "ok"
+                    )
+                    post["rewrite"] = cleaned
+
+            try:
+                mode = self.publisher.publish(post)
+                self.db.mark_sent(post["id"])
+                log.info(
+                    "Published %s/%s via %s",
+                    post["channel"],
+                    post["message_id"],
+                    mode,
+                )
+            except TelegramError as exc:
+                self.handle_publish_error(post, exc)
+            except Exception as exc:  # noqa: BLE001
+                self.handle_publish_error(post, exc)
+
+    def handle_publish_error(self, post: dict[str, Any], exc: Exception) -> None:
+        attempts = int(post.get("attempts") or 0) + 1
+        error_text = str(exc)
+        retry_after = getattr(exc, "retry_after", None)
+        if retry_after:
+            delay = int(retry_after)
+        else:
+            delay = min(1800, 2 ** min(attempts, 9))
+
+        if attempts >= self.config.max_attempts:
+            self.db.mark_failed(post["id"], error_text)
+            log.error(
+                "Giving up on %s/%s after %d attempts: %s",
+                post["channel"],
+                post["message_id"],
+                attempts,
+                error_text,
+            )
+            self.alert_once(
+                f"failed:{post['id']}",
+                f"⚠️ فشل نشر {post['channel']}/{post['message_id']} بعد {attempts} محاولات:\n{error_text[:300]}",
+            )
+            return
+
+        retry_at = utcnow() + timedelta(seconds=delay)
+        self.db.schedule_retry(post["id"], error_text, retry_at, attempts)
+        log.warning(
+            "Publish failed for %s/%s (attempt %d), retrying in %ds: %s",
+            post["channel"],
+            post["message_id"],
+            attempts,
+            delay,
+            error_text,
+        )
+
+    # ------------------------------------------------------------------- updates
+    def process_updates(self) -> None:
+        offset = int(self.db.kv_get("update_offset", "0") or 0)
+        updates = self.api.get_updates(
+            offset,
+            timeout=3,
+            allowed_updates=["message", "callback_query"],
+        )
+        for update in updates:
+            offset = int(update["update_id"]) + 1
+            try:
+                self.handle_update(update)
+            except Exception:  # noqa: BLE001
+                log.exception("Could not handle update %s", update.get("update_id"))
+        if updates:
+            self.db.kv_set("update_offset", str(offset))
+
+    def handle_update(self, update: dict[str, Any]) -> None:
+        if "callback_query" in update:
+            self.handle_callback(update["callback_query"])
+        elif "message" in update:
+            self.handle_message(update["message"])
+
+    # ------------------------------------------------------------------- commands
+    def is_admin(self, user_id: int) -> bool:
+        return user_id in self.config.admin_ids or self.db.is_admin(user_id)
+
+    def handle_message(self, message: dict[str, Any]) -> None:
+        chat = message.get("chat", {})
+        chat_id = chat.get("id")
+        user = message.get("from", {})
+        user_id = user.get("id")
+        text = (message.get("text") or "").strip()
+        if not chat_id or not user_id or not text:
+            return
+
+        if not self.config.admin_ids and not self.db.list_admins():
+            if self.config.claim_code:
+                parts = text.split(maxsplit=1)
+                supplied = parts[1].strip() if len(parts) > 1 else ""
+                if supplied != self.config.claim_code:
+                    self.api.send_message(
+                        chat_id,
+                        "لتفعيل البوت أرسل:\n"
+                        "/start رمز-التفعيل\n\n"
+                        "الرمز موجود في ملف .env عند صاحب البوت.",
+                    )
+                    return
+            self.db.add_admin(user_id)
+            self.config.admin_ids.add(user_id)
+            log.info("Registered first admin: %s", user_id)
+
+        if not self.is_admin(user_id):
+            self.api.send_message(
+                str(chat_id),
+                "هذا البوت خاص بإدارة القناة.\nإذا كنت المسؤول، تواصل مع مالك البوت.",
+            )
+            return
+
+        if self.pending_state.get(user_id) == "awaiting_channel" and not text.startswith("/"):
+            self.pending_state.pop(user_id, None)
+            self.add_channel_from_text(chat_id, text)
+            return
+
+        command, _, argument = text.partition(" ")
+        command = command.split("@", 1)[0].lower()
+
+        if command == "/start":
+            self.send_main_menu(chat_id)
+        elif command == "/addchannel":
+            if argument.strip():
+                self.add_channel_from_text(chat_id, argument)
+            else:
+                self.pending_state[user_id] = "awaiting_channel"
+                self.api.send_message(
+                    chat_id,
+                    "ابعت رابط القناة العامة أو اسمها الآن.\nمثال:\n`https://t.me/asmailpress`",
+                )
+        elif command == "/channels":
+            self.send_channel_list(chat_id)
+        elif command == "/status":
+            self.send_status(chat_id)
+        elif command == "/pause":
+            self.db.kv_set("paused", "1")
+            self.api.send_message(chat_id, "⏸ تم إيقاف النشر مؤقتًا. الرسائل تُخزن وتنتظر.")
+        elif command == "/resume":
+            self.db.kv_delete("paused")
+            self.api.send_message(chat_id, "▶️ تم تشغيل النشر من جديد.")
+        elif command == "/test":
+            self.send_test_post(chat_id)
+        elif command == "/help":
+            self.api.send_message(
+                chat_id,
+                "الأوامر:\n"
+                "/start — لوحة التحكم\n"
+                "/addchannel — إضافة قناة\n"
+                "/channels — القنوات\n"
+                "/status — الحالة\n"
+                "/test — اختبار إرسال آخر خبر لك فقط\n"
+                "/pause — إيقاف النشر\n"
+                "/resume — تشغيل النشر",
+            )
+        else:
+            self.send_main_menu(chat_id)
+
+    def send_main_menu(self, chat_id: int) -> None:
+        keyboard = {
+            "inline_keyboard": [
+                [{"text": "➕ إضافة قناة", "callback_data": "add"}],
+                [{"text": "📋 القنوات", "callback_data": "list"}],
+                [{"text": "📊 الحالة", "callback_data": "status"}],
+                [{"text": "🧪 اختبار الوسائط (لك فقط)", "callback_data": "test"}],
+                [
+                    {"text": "⏸ إيقاف النشر", "callback_data": "pause"},
+                    {"text": "▶️ تشغيل", "callback_data": "resume"},
+                ],
+            ]
+        }
+        self.api.send_message(
+            chat_id,
+            "لوحة تحكم بوت الأخبار\n"
+            f"الوضع: {'تجريبي (لا ينشر)' if self.config.dry_run else 'نشر مباشر'}\n"
+            f"القناة الهدف: {self.config.target_channel}",
+            reply_markup=keyboard,
+        )
+
+    def handle_callback(self, callback: dict[str, Any]) -> None:
+        callback_id = callback.get("id")
+        user = callback.get("from", {})
+        user_id = user.get("id")
+        message = callback.get("message", {})
+        chat_id = message.get("chat", {}).get("id")
+        message_id = message.get("message_id")
+        data = (callback.get("data") or "").strip()
+
+        if callback_id:
+            self.api.answer_callback_query(callback_id)
+        if not chat_id or not user_id:
+            return
+        if not self.is_admin(user_id):
+            self.api.send_message(chat_id, "غير مصرح.")
+            return
+
+        if data == "add":
+            self.pending_state[user_id] = "awaiting_channel"
+            self.api.send_message(
+                chat_id,
+                "ابعت رابط القناة العامة أو اسمها الآن.\nمثال:\n`https://t.me/asmailpress`",
+            )
+        elif data == "list":
+            self.send_channel_list(chat_id, message_id)
+        elif data.startswith("del:"):
+            username = data.split(":", 1)[1]
+            self.db.remove_channel(username)
+            self.send_channel_list(chat_id, message_id)
+        elif data == "status":
+            self.send_status(chat_id, message_id)
+        elif data == "test":
+            self.send_test_post(chat_id)
+        elif data == "pause":
+            self.db.kv_set("paused", "1")
+            self.api.send_message(chat_id, "⏸ تم إيقاف النشر مؤقتًا.")
+        elif data == "resume":
+            self.db.kv_delete("paused")
+            self.api.send_message(chat_id, "▶️ تم تشغيل النشر.")
+        elif data == "menu":
+            self.send_main_menu(chat_id)
+
+    def add_channel_from_text(self, chat_id: int, raw: str) -> None:
+        usernames = parse_usernames(raw)
+        if not usernames:
+            self.api.send_message(
+                chat_id,
+                "ما قدرت أقرأ اسم القناة. ابعت رابطًا مثل:\n`https://t.me/asmailpress`",
+            )
+            return
+        username = usernames[0]
+        if self.db.get_channel(username):
+            self.api.send_message(chat_id, f"القناة @{username} مضافة أصلًا.")
+            return
+
+        self.api.send_message(chat_id, f"جاري فحص @{username} ...")
+        try:
+            title = validate_channel(username)
+            latest, title, _ = bootstrap_channel(username)
+            self.db.add_channel(username, title=title)
+            self.db.update_channel(
+                username,
+                title=title,
+                last_seen_id=latest,
+                last_fetch_at=now_iso(),
+                clear_error=True,
+            )
+        except PreviewError as exc:
+            self.api.send_message(
+                chat_id,
+                f"ما قدرت أضيف @{username}:\n{exc}\n\n"
+                "تأكد إنها قناة عامة وفيها Web Preview.",
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Could not add channel %s", username)
+            self.api.send_message(chat_id, f"خطأ أثناء إضافة @{username}: {exc}")
+            return
+
+        self.next_fetch[username] = time.monotonic() + self.config.poll_interval_seconds
+        self.api.send_message(
+            chat_id,
+            f"✅ تمت إضافة @{username}\n"
+            f"الاسم: {title}\n"
+            f"آخر رسالة مرصودة: {latest}\n"
+            "لن تُنشر الأخبار القديمة، وستبدأ المراقبة من الآن.",
+        )
+
+    def send_channel_list(self, chat_id: int, message_id: int | None = None) -> None:
+        channels = self.db.list_channels()
+        if not channels:
+            text = "ما في قنوات مضافة."
+            keyboard = {"inline_keyboard": [[{"text": "➕ إضافة قناة", "callback_data": "add"}]]}
+        else:
+            lines = ["📋 القنوات المراقبة:"]
+            keyboard_rows = []
+            for channel in channels:
+                state = "✅" if channel["enabled"] else "⏸"
+                lines.append(
+                    f"{state} @{channel['username']} — {channel['title'] or 'بدون اسم'}\n"
+                    f"   آخر ID: {channel['last_seen_id']} | "
+                    f"آخر فحص: {channel['last_fetch_at'] or '—'}"
+                )
+                if channel["last_error"]:
+                    lines.append(f"   ⚠️ {channel['last_error'][:120]}")
+                keyboard_rows.append(
+                    [
+                        {
+                            "text": f"❌ حذف @{channel['username']}",
+                            "callback_data": f"del:{channel['username']}",
+                        }
+                    ]
+                )
+            keyboard_rows.append([{"text": "➕ إضافة قناة", "callback_data": "add"}])
+            keyboard_rows.append([{"text": "🔙 رجوع", "callback_data": "menu"}])
+            text = "\n".join(lines)
+            keyboard = {"inline_keyboard": keyboard_rows}
+
+        if message_id:
+            try:
+                self.api.edit_message_text(chat_id, message_id, text, reply_markup=keyboard)
+                return
+            except TelegramError:
+                pass
+        self.api.send_message(chat_id, text, reply_markup=keyboard)
+
+    def send_status(self, chat_id: int, message_id: int | None = None) -> None:
+        counts = self.db.counts()
+        channels = self.db.list_channels()
+        paused = self.db.kv_get("paused") == "1"
+        lines = [
+            "📊 حالة البوت",
+            f"الوضع: {'متوقف مؤقتًا' if paused else 'يعمل'}",
+            f"النشر: {'تجريبي' if self.config.dry_run else 'مباشر'}",
+            f"القناة الهدف: {self.config.target_channel}",
+            f"القنوات: {len(channels)}",
+            "",
+            "الطابور:",
+            f"⏳ بانتظار النشر: {counts.get('pending', 0)}",
+            f"✅ منشور: {counts.get('sent', 0)}",
+            f"♻️ مكرر: {counts.get('duplicate', 0)}",
+            f"❌ فشل: {counts.get('failed', 0)}",
+        ]
+        errors = self.db.recent_errors(3)
+        if errors:
+            lines.append("\nآخر الأخطاء:")
+            for error in errors:
+                lines.append(
+                    f"• {error['channel']}/{error['message_id']}: "
+                    f"{(error['last_error'] or '')[:100]}"
+                )
+        text = "\n".join(lines)
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {"text": "⏸ إيقاف", "callback_data": "pause"},
+                    {"text": "▶️ تشغيل", "callback_data": "resume"},
+                ],
+                [{"text": "🔙 رجوع", "callback_data": "menu"}],
+            ]
+        }
+        if message_id:
+            try:
+                self.api.edit_message_text(chat_id, message_id, text, reply_markup=keyboard)
+                return
+            except TelegramError:
+                pass
+        self.api.send_message(chat_id, text, reply_markup=keyboard)
+
+    def send_test_post(self, chat_id: int) -> None:
+        post = self.db.get_latest_post()
+        if not post:
+            self.api.send_message(chat_id, "ما في منشورات بعد. انتظر أول خبر.")
+            return
+        if not post.get("rewrite"):
+            result = self.rewriter.rewrite(post.get("text") or "", allow_defer=False)
+            self.db.set_rewrite(post["id"], result.text, result.status)
+            post["rewrite"] = result.text
+            post["rewrite_status"] = result.status
+        try:
+            mode = self.publisher.publish(post, chat_id=str(chat_id), force=True)
+            self.api.send_message(
+                chat_id,
+                f"✅ اختبار الإرسال تم ({mode}).\n"
+                "هذه الرسالة وصلتك أنت فقط، ولم تُنشر في القناة.",
+            )
+        except Exception as exc:  # noqa: BLE001 - report to admin, keep running
+            log.exception("Test publish failed")
+            self.api.send_message(chat_id, f"❌ فشل الاختبار:\n{str(exc)[:500]}")
+
+    def alert_once(self, key: str, text: str, cooldown: int = 300) -> None:
+        now = time.monotonic()
+        if now - self.last_alert.get(key, 0) < cooldown:
+            return
+        self.last_alert[key] = now
+        admins = set(self.config.admin_ids) | set(self.db.list_admins())
+        for admin_id in admins:
+            try:
+                self.api.send_message(str(admin_id), text)
+            except Exception:  # noqa: BLE001
+                log.debug("Could not alert admin %s", admin_id, exc_info=True)

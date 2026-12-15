@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from .config import Config
+from .telegram import TelegramAPI, TelegramError
+
+log = logging.getLogger(__name__)
+
+
+class Publisher:
+    def __init__(self, config: Config, api: TelegramAPI):
+        self.config = config
+        self.api = api
+        self.max_bytes = config.max_media_mb * 1024 * 1024
+
+    def publish(
+        self,
+        post: dict[str, Any],
+        *,
+        chat_id: str | None = None,
+        force: bool = False,
+    ) -> str:
+        text = (post.get("rewrite") or post.get("text") or "").strip()
+        media = self._media(post)
+        target = chat_id or self.config.target_channel
+        if self.config.dry_run and not force:
+            log.info(
+                "[DRY RUN] would publish %s/%s (%d media, %d chars)",
+                post.get("channel"),
+                post.get("message_id"),
+                len(media),
+                len(text),
+            )
+            return "dry-run"
+
+        if not media:
+            self.api.send_message(target, text or "—")
+            return "text"
+
+        prepared = self._prepare_media(media)
+        if not prepared:
+            self.api.send_message(target, text or "—")
+            return "text-after-media-failure"
+
+        try:
+            self._send_media(prepared, text, target)
+            return "media"
+        except TelegramError as exc:
+            # A bad media item must not block the news text.
+            if exc.error_code in {400, 413, 415}:
+                log.warning("Media rejected, sending text only: %s", exc)
+                self.api.send_message(target, text or "—")
+                return "text-after-media-rejection"
+            raise
+
+    @staticmethod
+    def _media(post: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = post.get("media")
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict) and item.get("url")]
+        raw_json = post.get("media_json")
+        if not raw_json:
+            return []
+        try:
+            parsed = json.loads(raw_json)
+        except (TypeError, ValueError):
+            return []
+        return [item for item in parsed if isinstance(item, dict) and item.get("url")]
+
+    def _prepare_media(self, media: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        prepared: list[dict[str, Any]] = []
+        for item in media[:10]:
+            url = item.get("url")
+            kind = item.get("type", "photo")
+            if not url:
+                continue
+            try:
+                data = self.api.download(url, max_bytes=self.max_bytes)
+            except Exception as exc:  # noqa: BLE001 - one bad item must not block the post
+                log.warning("Could not download media %s: %s", url[:120], exc)
+                continue
+            prepared.append({"type": kind, "data": data, "url": url})
+        return prepared
+
+    def _send_media(self, media: list[dict[str, Any]], text: str, target: str) -> None:
+        caption = text if 0 < len(text) <= 1024 else None
+
+        if len(media) == 1:
+            item = media[0]
+            if item["type"] == "video":
+                self.api.send_video(target, item["data"], caption=caption)
+            else:
+                self.api.send_photo(target, item["data"], caption=caption)
+            if text and caption is None:
+                self.api.send_message(target, text)
+            return
+
+        # Albums: up to 10 items per group.
+        for start in range(0, len(media), 10):
+            chunk = media[start : start + 10]
+            group: list[dict[str, Any]] = []
+            files: dict[str, Any] = {}
+            for index, item in enumerate(chunk):
+                attach = f"file{start + index}"
+                files[attach] = (
+                    f"{attach}.mp4" if item["type"] == "video" else f"{attach}.jpg",
+                    item["data"],
+                )
+                entry: dict[str, Any] = {
+                    "type": "video" if item["type"] == "video" else "photo",
+                    "media": f"attach://{attach}",
+                }
+                if index == 0 and caption:
+                    entry["caption"] = caption
+                group.append(entry)
+            self.api.send_media_group(target, group, files=files)
+
+        if text and caption is None:
+            self.api.send_message(target, text)
