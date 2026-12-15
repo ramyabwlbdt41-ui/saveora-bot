@@ -291,6 +291,23 @@ class Database:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_next_pending_post(self) -> dict[str, Any] | None:
+        """Return the earliest unhandled post, regardless of readiness.
+
+        The worker checks readiness itself so a newer post can never overtake
+        an older pending one (strict first-in, first-out publishing order).
+        """
+        row = self.conn.execute(
+            """
+            SELECT * FROM posts
+            WHERE status = 'pending'
+              AND duplicate_of IS NULL
+            ORDER BY event_time ASC, id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+        return dict(row) if row else None
+
     def mark_sent(self, post_id: int) -> None:
         self.conn.execute(
             "UPDATE posts SET status = 'sent', sent_at = ?, last_error = NULL, updated_at = ? WHERE id = ?",
