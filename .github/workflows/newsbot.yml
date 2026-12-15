@@ -61,6 +61,7 @@ jobs:
           REWRITE_PROVIDER: "auto"
           GEMINI_API_KEY: ${{ secrets.NEWS_GEMINI_API_KEY || secrets.AI_KEY }}
           GEMINI_MODEL: "gemini-3.5-flash"
+          POLLINATIONS_MODEL: "openai-fast"
           POLLINATIONS_MIN_INTERVAL: "45"
           DB_PATH: "data/bot.db"
           LOG_PATH: "logs/bot.log"
