@@ -88,6 +88,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "errors": 0,
     "created": "",
     "imported": [],        # بصمات ملفات الاستيراد التي أُضيفت
+    "pending_chat_at": 0.0,  # آخر مرة طلب المالك إضافة وجهة (ينتهي بعد 15 د)
 }
 
 PENDING: dict[str, Any] = {}     # حالة إدخال المالك
@@ -161,6 +162,46 @@ def remove_target(idx: int) -> bool:
         save_state()
         return True
     return False
+
+
+def begin_chat_wait() -> None:
+    """يفتح وضع انتظار وجهة جديدة — محفوظ بالحالة حتى ما يضيع لو أعاد جيت هاب التشغيل."""
+    PENDING["chat"] = True
+    STATE["pending_chat_at"] = time.time()
+    save_state()
+
+
+def chat_waiting() -> bool:
+    if PENDING.get("chat"):
+        return True
+    ts = float(STATE.get("pending_chat_at") or 0)
+    return bool(ts) and (time.time() - ts) < 900
+
+
+def clear_chat_wait() -> None:
+    PENDING.pop("chat", None)
+    if STATE.get("pending_chat_at"):
+        STATE["pending_chat_at"] = 0.0
+        save_state()
+
+
+def forwarded_chat(msg):
+    """القناة/المجموعة اللي انحوّلت منها الرسالة — Bot API 7+ بيستعمل forward_origin."""
+    origin = getattr(msg, "forward_origin", None)
+    if origin is not None:
+        chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if chat is not None:
+            return chat
+    return getattr(msg, "forward_from_chat", None)
+
+
+def looks_like_chat_ref(text: str) -> bool:
+    """رابط t.me أو @اسم — يُفهم تلقائياً كوجهة نشر."""
+    t = (text or "").strip()
+    return bool(
+        re.search(r"(?:t\.me|telegram\.me)/[A-Za-z0-9_+]+", t)
+        or re.fullmatch(r"@[A-Za-z0-9_]{4,}", t)
+    )
 
 
 def import_pending() -> int:
@@ -357,9 +398,9 @@ def targets_text() -> str:
         sep(),
         targets_line(),
         "",
-        "• <b>قناة:</b> أرسل <code>@اسم_القناة</code> من هنا.",
-        "• <b>مجموعة:</b> ضيف البوت جوّاها واكتب <code>/reg</code>.",
-        "• أو <b>حوّل</b> رسالة من القناة لهون.",
+        "• <b>قناة:</b> ابعت رابطها <code>t.me/اسم_القناة</code> أو <code>@اسم_القناة</code> بأي وقت.",
+        "• <b>أي قناة/مجموعة:</b> <b>حوّل</b> رسالة منها لهون — بدون أزرار.",
+        "• <b>مجموعة:</b> أو ضيف البوت جوّاها واكتب <code>/reg</code>.",
         "",
         "البوت لازم يكون <b>أدمن</b> بكل وجهة، وبيستحمل عدة مجموعات + قناة مع بعض.",
     ]
@@ -446,7 +487,7 @@ async def cmd_setchat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if args:
         await apply_chat_arg(update, context, " ".join(args))
         return
-    PENDING["chat"] = True
+    begin_chat_wait()
     await update.message.reply_text(
         "📡 <b>إضافة وجهة نشر</b>\n\n"
         "• للقنوات/public groups: أرسل <code>@my_channel</code> أو رابطها.\n"
@@ -604,6 +645,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def start_add(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
     global STATUS_MSG
+    clear_chat_wait()
     PENDING["add"] = True
     ADD_BUFFER.clear()
     STATUS_MSG = await context.bot.send_message(
@@ -656,10 +698,10 @@ async def on_owner_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if msg is None or user is None or not owner_only(user.id):
         return
 
-    if PENDING.get("chat"):
-        PENDING.pop("chat", None)
-        if msg.forward_from_chat is not None:
-            chat = msg.forward_from_chat
+    if chat_waiting():
+        clear_chat_wait()
+        chat = forwarded_chat(msg)
+        if chat is not None:
             try:
                 full = await context.bot.get_chat(chat.id)
                 await _set_chat_direct(update, context, full.id, full.title or str(full.id))
@@ -672,7 +714,27 @@ async def on_owner_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await msg.reply_text("❌ أرسل @name أو رابط t.me أو حوّل رسالة من القناة.")
         return
 
-    if not PENDING.get("add"):
+    in_add = bool(PENDING.get("add"))
+
+    # بدون ما تضغط أي زر: رسالة محوّلة من قناة/مجموعة = وجهة نشر
+    fwd = forwarded_chat(msg)
+    if fwd is not None and not in_add:
+        try:
+            full = await context.bot.get_chat(fwd.id)
+            await _set_chat_direct(update, context, full.id, full.title or str(full.id))
+        except Exception as exc:  # noqa: BLE001
+            await msg.reply_text(
+                f"❌ ما قدرت أضيف الوجهة:\n<code>{html.escape(str(exc)[:160])}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    # بدون ما تضغط أي زر: رابط t.me أو @اسم = وجهة نشر
+    if not in_add and msg.text and looks_like_chat_ref(msg.text):
+        await apply_chat_arg(update, context, msg.text.strip())
+        return
+
+    if not in_add:
         return
 
     # رسالة فيها منشورات مرقّمة → تُقصّ تلقائياً وتُضاف كمنشورات نصية
@@ -923,9 +985,10 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             panel_kb(),
         )
     elif action == "chat":
+        begin_chat_wait()
         await _safe_edit(q, targets_text(), targets_kb())
     elif action == "chatadd":
-        PENDING["chat"] = True
+        begin_chat_wait()
         await _safe_edit(
             q,
             "📡 <b>إضافة وجهة</b>\n\n"
