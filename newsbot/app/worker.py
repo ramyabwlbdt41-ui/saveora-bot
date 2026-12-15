@@ -70,11 +70,14 @@ class NewsBot:
             log.warning("Bot may not be able to post to the target channel")
 
         self.bootstrap_channels()
+        counts = self.db.counts()
         log.info(
-            "Running. dry_run=%s channels=%d rewrite_providers=%s",
+            "Running. dry_run=%s channels=%d rewrite_providers=%s paused=%s pending=%d",
             self.config.dry_run,
             len(self.db.list_channels(enabled_only=True)),
             self.rewriter.providers or ["template"],
+            self.db.kv_get("paused") == "1",
+            counts.get("pending", 0),
         )
 
         # Commands and buttons must stay responsive even while a slow rewrite
