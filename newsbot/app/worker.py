@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from datetime import timedelta
 from typing import Any
@@ -27,13 +28,26 @@ log = logging.getLogger(__name__)
 class NewsBot:
     def __init__(self, config: Config):
         self.config = config
-        self.db = Database(config.db_path)
+        self._main_db = Database(config.db_path)
+        self._local = threading.local()
         self.api = TelegramAPI(config.bot_token)
         self.rewriter = Rewriter(config)
         self.publisher = Publisher(config, self.api)
         self.pending_state: dict[int, str] = {}
         self.next_fetch: dict[str, float] = {}
         self.last_alert: dict[str, float] = {}
+
+    @property
+    def db(self) -> Database:
+        """Return a per-thread SQLite connection (updates run in their own thread)."""
+        if threading.current_thread() is threading.main_thread():
+            return self._main_db
+        db = getattr(self._local, "db", None)
+        if db is None:
+            db = Database(self.config.db_path)
+            db.initialize()
+            self._local.db = db
+        return db
 
     # ------------------------------------------------------------------- startup
     def run(self) -> None:
@@ -63,9 +77,14 @@ class NewsBot:
             self.rewriter.providers or ["template"],
         )
 
+        # Commands and buttons must stay responsive even while a slow rewrite
+        # or media upload is in progress, so poll Telegram in its own thread.
+        threading.Thread(
+            target=self._updates_loop, name="updates", daemon=True
+        ).start()
+
         try:
             while True:
-                self._safe(self.process_updates, "process_updates")
                 self._safe(self.fetch_due_channels, "fetch_due_channels")
                 self._safe(self.process_due_posts, "process_due_posts")
                 time.sleep(1)
@@ -73,6 +92,14 @@ class NewsBot:
             log.info("Stopping on KeyboardInterrupt")
         finally:
             self.db.close()
+
+    def _updates_loop(self) -> None:
+        while True:
+            try:
+                self.process_updates()
+            except Exception:  # noqa: BLE001 - keep polling through network errors
+                log.exception("Unhandled error in process_updates")
+                time.sleep(2)
 
     def _safe(self, func: Any, name: str) -> None:
         try:
@@ -461,7 +488,10 @@ class NewsBot:
         data = (callback.get("data") or "").strip()
 
         if callback_id:
-            self.api.answer_callback_query(callback_id)
+            try:
+                self.api.answer_callback_query(callback_id)
+            except TelegramError as exc:
+                log.warning("Could not answer callback query: %s", exc)
         if not chat_id or not user_id:
             return
         if not self.is_admin(user_id):
