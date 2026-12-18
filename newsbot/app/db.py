@@ -322,6 +322,18 @@ class Database:
         self.conn.commit()
         return int(cur.rowcount or 0)
 
+    def skip_post(self, post_id: int, reason: str) -> None:
+        """Drop a queued post without publishing it (e.g. an advertisement)."""
+        self.conn.execute(
+            """
+            UPDATE posts
+            SET status = 'discarded', last_error = ?, updated_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (reason[:500], now_iso(), post_id),
+        )
+        self.conn.commit()
+
     def mark_sent(self, post_id: int) -> None:
         self.conn.execute(
             "UPDATE posts SET status = 'sent', sent_at = ?, last_error = NULL, updated_at = ? WHERE id = ?",
