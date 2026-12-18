@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import html
 import json
 import logging
 from typing import Any
 
 from .config import Config
-from .telegram import TelegramAPI, TelegramError
+from .telegram import TelegramAPI, TelegramError, split_text
 
 log = logging.getLogger(__name__)
+
+BOLD_CHUNK_LIMIT = 3500
+CAPTION_LIMIT = 1024
+
+
+def bold_html(text: str) -> str:
+    """Escape text and wrap it in a Telegram bold entity."""
+    return f"<b>{html.escape((text or '—').strip() or '—', quote=False)}</b>"
 
 
 class Publisher:
@@ -15,6 +24,16 @@ class Publisher:
         self.config = config
         self.api = api
         self.max_bytes = config.max_media_mb * 1024 * 1024
+
+    def _send_text(self, target: str, text: str) -> None:
+        plain = (text or "").strip() or "—"
+        for chunk in split_text(plain, BOLD_CHUNK_LIMIT):
+            self.api.send_message(
+                target,
+                bold_html(chunk),
+                parse_mode="HTML",
+                split=False,
+            )
 
     def publish(
         self,
@@ -37,12 +56,12 @@ class Publisher:
             return "dry-run"
 
         if not media:
-            self.api.send_message(target, text or "—")
+            self._send_text(target, text)
             return "text"
 
         prepared = self._prepare_media(media)
         if not prepared:
-            self.api.send_message(target, text or "—")
+            self._send_text(target, text)
             return "text-after-media-failure"
 
         try:
@@ -52,7 +71,7 @@ class Publisher:
             # A bad media item must not block the news text.
             if exc.error_code in {400, 413, 415}:
                 log.warning("Media rejected, sending text only: %s", exc)
-                self.api.send_message(target, text or "—")
+                self._send_text(target, text)
                 return "text-after-media-rejection"
             raise
 
@@ -86,16 +105,28 @@ class Publisher:
         return prepared
 
     def _send_media(self, media: list[dict[str, Any]], text: str, target: str) -> None:
-        caption = text if 0 < len(text) <= 1024 else None
+        plain = (text or "").strip()
+        caption = bold_html(plain) if 0 < len(plain) <= CAPTION_LIMIT else None
+        parse_mode = "HTML" if caption else None
 
         if len(media) == 1:
             item = media[0]
             if item["type"] == "video":
-                self.api.send_video(target, item["data"], caption=caption)
+                self.api.send_video(
+                    target,
+                    item["data"],
+                    caption=caption,
+                    parse_mode=parse_mode,
+                )
             else:
-                self.api.send_photo(target, item["data"], caption=caption)
-            if text and caption is None:
-                self.api.send_message(target, text)
+                self.api.send_photo(
+                    target,
+                    item["data"],
+                    caption=caption,
+                    parse_mode=parse_mode,
+                )
+            if plain and caption is None:
+                self._send_text(target, plain)
             return
 
         # Albums: up to 10 items per group.
@@ -115,8 +146,9 @@ class Publisher:
                 }
                 if index == 0 and caption:
                     entry["caption"] = caption
+                    entry["parse_mode"] = "HTML"
                 group.append(entry)
             self.api.send_media_group(target, group, files=files)
 
-        if text and caption is None:
-            self.api.send_message(target, text)
+        if plain and caption is None:
+            self._send_text(target, plain)
