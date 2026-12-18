@@ -23,6 +23,30 @@ SIGNATURE_WORDS = (
 )
 
 
+# Extra phrases removed only from specific source channels (never from news
+# published by other channels).
+CHANNEL_REMOVE_PHRASES: dict[str, tuple[str, ...]] = {
+    "shehabtelegram2": (r"مراسل\s+شهاب",),
+}
+
+
+def strip_channel_phrases(text: str, channel: str) -> str:
+    """Remove source-specific phrases (e.g. 'مراسل شهاب' from Shehab posts)."""
+    key = (channel or "").strip().lower().lstrip("@")
+    phrases = CHANNEL_REMOVE_PHRASES.get(key)
+    if not phrases:
+        return text or ""
+    result = text or ""
+    for phrase in phrases:
+        result = re.sub(rf"[ \t]*(?:{phrase})[ \t]*:?", " ", result, flags=re.IGNORECASE)
+    result = re.sub(r"(?m)^[ \t]*[|:•\-–—]+[ \t]*", "", result)
+    result = re.sub(r"(?m)[ \t]*[|:•\-–—]+[ \t]*$", "", result)
+    result = re.sub(r"[ \t]{2,}", " ", result)
+    result = re.sub(r" *\n *", "\n", result)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
+
+
 def _is_signature_line(line: str, channels: set[str]) -> bool:
     lowered = line.lower()
     if any(f"@{channel}" in lowered for channel in channels):
