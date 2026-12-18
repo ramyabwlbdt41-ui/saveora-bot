@@ -114,14 +114,19 @@ class TelegramAPI:
         *,
         reply_markup: dict[str, Any] | None = None,
         disable_web_page_preview: bool = True,
+        parse_mode: str | None = None,
+        split: bool = True,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for chunk in split_text(text):
+        chunks = split_text(text) if split else [text]
+        for chunk in chunks:
             params: dict[str, Any] = {
                 "chat_id": chat_id,
                 "text": chunk,
                 "disable_web_page_preview": "true" if disable_web_page_preview else "false",
             }
+            if parse_mode:
+                params["parse_mode"] = parse_mode
             if reply_markup is not None:
                 params["reply_markup"] = reply_markup
             results.append(self.call("sendMessage", params, timeout=60))
@@ -180,6 +185,7 @@ class TelegramAPI:
         photo: bytes | str,
         *,
         caption: str | None = None,
+        parse_mode: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"chat_id": chat_id}
         files = None
@@ -188,7 +194,9 @@ class TelegramAPI:
         else:
             params["photo"] = photo
         if caption:
-            params["caption"] = caption[:1024]
+            params["caption"] = caption
+            if parse_mode:
+                params["parse_mode"] = parse_mode
         return self.call("sendPhoto", params, files=files, timeout=120)
 
     def send_video(
@@ -197,6 +205,7 @@ class TelegramAPI:
         video: bytes | str,
         *,
         caption: str | None = None,
+        parse_mode: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"chat_id": chat_id}
         files = None
@@ -205,7 +214,9 @@ class TelegramAPI:
         else:
             params["video"] = video
         if caption:
-            params["caption"] = caption[:1024]
+            params["caption"] = caption
+            if parse_mode:
+                params["parse_mode"] = parse_mode
         return self.call("sendVideo", params, files=files, timeout=180)
 
     def send_document(
