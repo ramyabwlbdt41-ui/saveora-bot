@@ -19,7 +19,7 @@ from .parser import (
 )
 from .publisher import Publisher
 from .rewriter import Rewriter
-from .sanitize import strip_source_signature
+from .sanitize import strip_channel_phrases, strip_source_signature
 from .telegram import TelegramAPI, TelegramError
 
 log = logging.getLogger(__name__)
@@ -53,21 +53,43 @@ class NewsBot:
     def run(self) -> None:
         self.db.initialize()
         self.db.seed_channels(self.config.seed_channels)
+        if self.db.kv_get("paused") == "1":
+            removed = self.db.discard_pending_posts()
+            if removed:
+                log.info("Paused: discarded %d leftover pending post(s)", removed)
 
-        me = self.api.get_me()
-        log.info("Bot started: @%s (%s)", me.get("username"), me.get("id"))
+        try:
+            me = self.api.get_me()
+            log.info("Bot started: @%s (%s)", me.get("username"), me.get("id"))
+        except Exception as exc:  # noqa: BLE001 - keep the service alive on startup network errors
+            log.warning("getMe failed at startup: %s", exc)
+            me = {"id": 0, "username": "?"}
 
-        chat = self.api.get_chat(self.config.target_channel)
-        member = self.api.get_chat_member(self.config.target_channel, int(me["id"]))
-        log.info(
-            "Target: %s (%s), bot status=%s, can_post=%s",
-            chat.get("title"),
-            chat.get("username"),
-            member.get("status"),
-            member.get("can_post_messages"),
-        )
-        if member.get("status") != "administrator" or not member.get("can_post_messages"):
-            log.warning("Bot may not be able to post to the target channel")
+        try:
+            chat = self.api.get_chat(self.config.target_channel)
+            member = (
+                self.api.get_chat_member(self.config.target_channel, int(me["id"]))
+                if me.get("id")
+                else {}
+            )
+            log.info(
+                "Target: %s (%s), bot status=%s, can_post=%s",
+                chat.get("title"),
+                chat.get("username"),
+                member.get("status"),
+                member.get("can_post_messages"),
+            )
+            if member and (
+                member.get("status") != "administrator"
+                or not member.get("can_post_messages")
+            ):
+                log.warning("Bot may not be able to post to the target channel")
+        except Exception as exc:  # noqa: BLE001 - never crash the whole bot on target check
+            log.warning(
+                "Could not verify target channel %s: %s",
+                self.config.target_channel,
+                exc,
+            )
 
         self.bootstrap_channels()
         counts = self.db.counts()
@@ -137,6 +159,9 @@ class NewsBot:
 
     # ------------------------------------------------------------------ fetching
     def fetch_due_channels(self) -> None:
+        # While paused: stop receiving altogether; nothing new is stored.
+        if self.db.kv_get("paused") == "1":
+            return
         monotonic_now = time.monotonic()
         for channel in self.db.list_channels(enabled_only=True):
             username = channel["username"]
@@ -194,7 +219,8 @@ class NewsBot:
         publish_after = iso(
             utcnow() + timedelta(seconds=self.config.publish_grace_seconds)
         )
-        text = strip_source_signature(post.text, self.channel_names())
+        text = strip_channel_phrases(post.text, post.channel)
+        text = strip_source_signature(text, self.channel_names())
         post_id = self.db.insert_post(
             channel=post.channel,
             message_id=post.message_id,
@@ -317,6 +343,8 @@ class NewsBot:
                     )
                     post["rewrite"] = cleaned
 
+            if self.db.kv_get("paused") == "1":
+                return
             try:
                 mode = self.publisher.publish(post)
                 self.db.mark_sent(post["id"])
@@ -395,6 +423,56 @@ class NewsBot:
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.config.admin_ids or self.db.is_admin(user_id)
 
+    # ------------------------------------------------------------- pause/resume
+    def pause_publishing(self, user_id: int | None = None) -> int:
+        """Pause both publishing and fetching; discard waiting posts."""
+        self.db.kv_set("paused", "1")
+        removed = self.db.discard_pending_posts()
+        log.info("Publishing paused by %s; discarded %d pending post(s)", user_id, removed)
+        return removed
+
+    def resume_publishing(self, user_id: int | None = None) -> tuple[int, dict[str, int]]:
+        """Resume from *now*: discard old backlog and reset channel baselines.
+
+        The paused flag stays set while baselines are refreshed so the main
+        loop cannot fetch or publish anything old during the switch.
+        """
+        self.db.kv_set("paused", "1")
+        removed = self.db.discard_pending_posts()
+        channels = self.db.list_channels(enabled_only=True)
+        baselines: dict[str, int] = {}
+        for channel in channels:
+            username = channel["username"]
+            try:
+                latest, title, _ = bootstrap_channel(username)
+                self.db.update_channel(
+                    username,
+                    title=title or channel.get("title") or "",
+                    last_seen_id=latest,
+                    last_fetch_at=now_iso(),
+                    clear_error=True,
+                )
+                baselines[username] = latest
+            except Exception as exc:  # noqa: BLE001 - retry baseline on next fetch
+                log.warning("Resume baseline failed for %s: %s", username, exc)
+                self.db.update_channel(
+                    username,
+                    last_seen_id=0,
+                    last_fetch_at=now_iso(),
+                    last_error=f"resume baseline failed: {exc}",
+                )
+        self.db.discard_pending_posts()
+        self.db.kv_delete("paused")
+        self.next_fetch = {c["username"]: 0.0 for c in channels}
+        log.info(
+            "Publishing resumed by %s; discarded=%d baselines=%d/%d",
+            user_id,
+            removed,
+            len(baselines),
+            len(channels),
+        )
+        return removed, baselines
+
     def handle_message(self, message: dict[str, Any]) -> None:
         chat = message.get("chat", {})
         chat_id = chat.get("id")
@@ -456,13 +534,24 @@ class NewsBot:
         elif command == "/status":
             self.send_status(chat_id)
         elif command == "/pause":
-            self.db.kv_set("paused", "1")
-            log.info("Publishing paused by %s", user_id)
-            self.api.send_message(chat_id, "⏸ تم إيقاف النشر مؤقتًا. الرسائل تُخزن وتنتظر.")
+            self.pause_publishing(user_id)
+            self.api.send_message(
+                chat_id,
+                "⏸ تم إيقاف النشر والاستقبال مؤقتًا.\n"
+                "لن يخزن البوت أي أخبار جديدة أثناء الإيقاف.",
+            )
         elif command == "/resume":
-            self.db.kv_delete("paused")
-            log.info("Publishing resumed by %s", user_id)
-            self.api.send_message(chat_id, "▶️ تم تشغيل النشر من جديد.")
+            removed, baselines = self.resume_publishing(user_id)
+            missing = len(self.db.list_channels(enabled_only=True)) - len(baselines)
+            message_text = (
+                "▶️ تم تشغيل النشر من جديد.\n"
+                "تم تجاهل الأخبار القديمة، ولن يُنشر إلا ما يصل من الآن."
+            )
+            if missing:
+                message_text += (
+                    f"\n⚠️ تعذر تحديث بداية {missing} قناة وسيُعاد ضبطها تلقائيًا."
+                )
+            self.api.send_message(chat_id, message_text)
         elif command == "/test":
             self.send_test_post(chat_id)
         elif command == "/help":
@@ -539,13 +628,24 @@ class NewsBot:
         elif data == "test":
             self.send_test_post(chat_id)
         elif data == "pause":
-            self.db.kv_set("paused", "1")
-            log.info("Publishing paused by %s", user_id)
-            self.api.send_message(chat_id, "⏸ تم إيقاف النشر مؤقتًا.")
+            self.pause_publishing(user_id)
+            self.api.send_message(
+                chat_id,
+                "⏸ تم إيقاف النشر والاستقبال مؤقتًا.\n"
+                "لن يخزن البوت أي أخبار جديدة أثناء الإيقاف.",
+            )
         elif data == "resume":
-            self.db.kv_delete("paused")
-            log.info("Publishing resumed by %s", user_id)
-            self.api.send_message(chat_id, "▶️ تم تشغيل النشر.")
+            removed, baselines = self.resume_publishing(user_id)
+            missing = len(self.db.list_channels(enabled_only=True)) - len(baselines)
+            message_text = (
+                "▶️ تم تشغيل النشر من جديد.\n"
+                "تم تجاهل الأخبار القديمة، ولن يُنشر إلا ما يصل من الآن."
+            )
+            if missing:
+                message_text += (
+                    f"\n⚠️ تعذر تحديث بداية {missing} قناة وسيُعاد ضبطها تلقائيًا."
+                )
+            self.api.send_message(chat_id, message_text)
         elif data == "menu":
             self.send_main_menu(chat_id)
 
@@ -639,7 +739,7 @@ class NewsBot:
         paused = self.db.kv_get("paused") == "1"
         lines = [
             "📊 حالة البوت",
-            f"الوضع: {'متوقف مؤقتًا' if paused else 'يعمل'}",
+            f"الوضع: {'متوقف مؤقتًا (لا نشر ولا استقبال)' if paused else 'يعمل'}",
             f"النشر: {'تجريبي' if self.config.dry_run else 'مباشر'}",
             f"القناة الهدف: {self.config.target_channel}",
             f"القنوات: {len(channels)}",
@@ -648,6 +748,7 @@ class NewsBot:
             f"⏳ بانتظار النشر: {counts.get('pending', 0)}",
             f"✅ منشور: {counts.get('sent', 0)}",
             f"♻️ مكرر: {counts.get('duplicate', 0)}",
+            f"⏹ ملغى: {counts.get('discarded', 0)}",
             f"❌ فشل: {counts.get('failed', 0)}",
         ]
         errors = self.db.recent_errors(3)
