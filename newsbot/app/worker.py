@@ -19,6 +19,7 @@ from .parser import (
 )
 from .publisher import Publisher
 from .rewriter import Rewriter
+from .ads import detect_ad
 from .sanitize import strip_channel_phrases, strip_source_signature
 from .telegram import TelegramAPI, TelegramError
 
@@ -221,6 +222,15 @@ class NewsBot:
         )
         text = strip_channel_phrases(post.text, post.channel)
         text = strip_source_signature(text, self.channel_names())
+        ad_reason = detect_ad(text) or detect_ad(post.text)
+        if ad_reason:
+            log.info(
+                "Skipped advertisement %s/%s (%s)",
+                post.channel,
+                post.message_id,
+                ad_reason,
+            )
+            return
         post_id = self.db.insert_post(
             channel=post.channel,
             message_id=post.message_id,
@@ -305,6 +315,16 @@ class NewsBot:
             next_attempt = post.get("next_attempt_at")
             if next_attempt and next_attempt > now:
                 return
+
+            if post.get("rewrite") is None and detect_ad(post.get("text") or ""):
+                # Defensive check for posts queued before ad filtering existed.
+                self.db.skip_post(post["id"], "advertisement")
+                log.info(
+                    "Skipped queued advertisement %s/%s",
+                    post["channel"],
+                    post["message_id"],
+                )
+                continue
 
             if post.get("rewrite") is None:
                 waits = int(post.get("rewrite_waits") or 0)
