@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from app.sanitize import strip_source_signature
+from app.sanitize import strip_channel_phrases, strip_source_signature
 
 
 class SanitizeTests(unittest.TestCase):
@@ -33,6 +33,16 @@ class SanitizeTests(unittest.TestCase):
     def test_keeps_plain_news(self) -> None:
         text = "استشهاد الحكيم همام ناهض عيد متأثرا بإصابته قبل عدة أسابيع"
         self.assertEqual(strip_source_signature(text, ["asmailpress"]), text)
+
+    def test_removes_shehab_correspondent_phrase(self) -> None:
+        text = "🔴 عاجل | مراسل شهاب: استشهاد الشاب حمودة طافش"
+        cleaned = strip_channel_phrases(text, "ShehabTelegram2")
+        self.assertEqual(cleaned, "🔴 عاجل | استشهاد الشاب حمودة طافش")
+        self.assertNotIn("مراسل شهاب", cleaned)
+
+    def test_shehab_phrase_not_removed_from_other_channels(self) -> None:
+        text = "مراسل شهاب: خبر من قناة أخرى"
+        self.assertEqual(strip_channel_phrases(text, "QudsN"), text)
 
 
 if __name__ == "__main__":
