@@ -308,6 +308,20 @@ class Database:
         ).fetchone()
         return dict(row) if row else None
 
+    def discard_pending_posts(self) -> int:
+        """Cancel every unpublished post (used on pause/resume)."""
+        cur = self.conn.execute(
+            """
+            UPDATE posts
+            SET status = 'discarded', last_error = 'discarded on pause/resume',
+                updated_at = ?
+            WHERE status = 'pending'
+            """,
+            (now_iso(),),
+        )
+        self.conn.commit()
+        return int(cur.rowcount or 0)
+
     def mark_sent(self, post_id: int) -> None:
         self.conn.execute(
             "UPDATE posts SET status = 'sent', sent_at = ?, last_error = NULL, updated_at = ? WHERE id = ?",
