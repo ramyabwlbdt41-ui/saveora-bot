@@ -46,9 +46,9 @@ jobs:
         working-directory: newsbot
         env:
           BOT_TOKEN: ${{ secrets.NEWS_BOT_TOKEN }}
-          TARGET_CHANNEL: "@velo_qi"
+          TARGET_CHANNEL: "@Khanyounis_News"
           ADMIN_IDS: "1732018269"
-          SEED_CHANNELS: "asmailpress,mohnadQ,ressed2026aa,muthanapress84"
+          SEED_CHANNELS: "asmailpress,mohnadQ,ressed2026aa,muthanapress84,M7war_al_krame,QudsN,ShehabTelegram2,nusaairat1,Nuseirat1"
           DRY_RUN: "0"
           POST_PREFIX: "📰 | "
           POLL_INTERVAL_SECONDS: "20"
@@ -69,8 +69,12 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           date +%s > /tmp/run_started
+          code=0
           timeout 21300 python -u -m app.main || code=$?
-          echo "exit code: ${code:-0}"
+          echo "exit code: ${code}"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
+            exit "$code"
+          fi
 
       - name: Save state (queue + admins + channels)
         if: always()
