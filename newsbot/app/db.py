@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .dedupe import normalize_for_match
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -226,6 +228,14 @@ class Database:
     def get_post(self, post_id: int) -> dict[str, Any] | None:
         row = self.conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
         return dict(row) if row else None
+
+    def set_text(self, post_id: int, text: str) -> None:
+        """Replace a queued post's stored text (e.g. clean clutter from old rows)."""
+        self.conn.execute(
+            "UPDATE posts SET text = ?, normalized = ?, updated_at = ? WHERE id = ?",
+            (text, normalize_for_match(text), now_iso(), post_id),
+        )
+        self.conn.commit()
 
     def get_recent_posts(
         self,

@@ -12,12 +12,25 @@ from app.worker import NewsBot
 
 
 class FakeRewriter:
-    def __init__(self, defer: bool = False):
+    def __init__(
+        self, defer: bool = False, duplicates: set[str] | None = None
+    ):
         self.defer = defer
+        self.duplicates = duplicates or set()
         self.calls: list[str] = []
+        self.recent_calls: list[list[str]] = []
 
-    def rewrite(self, text: str, *, allow_defer: bool = True) -> RewriteResult:
+    def rewrite(
+        self,
+        text: str,
+        *,
+        allow_defer: bool = True,
+        recent: list[str] | None = None,
+    ) -> RewriteResult:
         self.calls.append(text)
+        self.recent_calls.append(list(recent or []))
+        if text in self.duplicates:
+            return RewriteResult("", "duplicate", "gemini")
         if self.defer:
             return RewriteResult("", "deferred", "pollinations", "rate limited", 30)
         return RewriteResult("محتوى معاد صياغته: " + text, "ok", "gemini")
@@ -114,6 +127,60 @@ class StrictOrderTests(unittest.TestCase):
         self.bot.process_due_posts()
 
         self.assertEqual(self.bot.publisher.published, [])
+
+    def test_duplicate_story_is_discarded_and_next_post_published(self) -> None:
+        now = utcnow()
+        first = self.add(
+            "a", 1, iso(now - timedelta(seconds=30)), iso(now - timedelta(seconds=5))
+        )
+        second = self.add(
+            "b", 2, iso(now - timedelta(seconds=20)), iso(now - timedelta(seconds=5))
+        )
+        self.bot.rewriter = FakeRewriter(duplicates={"خبر 2"})
+
+        self.bot.process_due_posts()
+
+        self.assertEqual(
+            self.bot.publisher.published,
+            ["خبر 1"],
+        )
+        self.assertEqual(self.bot.db.get_post(first)["status"], "sent")
+        self.assertEqual(self.bot.db.get_post(second)["status"], "discarded")
+        self.assertEqual(self.bot.db.get_post(second)["last_error"], "duplicate story")
+
+    def test_recent_sent_rewrites_are_passed_to_rewriter(self) -> None:
+        now = utcnow()
+        self.add("a", 1, iso(now - timedelta(seconds=30)), iso(now - timedelta(seconds=5)))
+        self.add("b", 2, iso(now - timedelta(seconds=20)), iso(now - timedelta(seconds=5)))
+
+        self.bot.process_due_posts()
+
+        self.assertEqual(self.bot.rewriter.recent_calls[0], [])
+        self.assertEqual(
+            self.bot.rewriter.recent_calls[1], ["محتوى معاد صياغته: خبر 1"]
+        )
+
+    def test_stale_post_text_is_cleaned_before_rewrite(self) -> None:
+        now = utcnow()
+        post_id = self.bot.db.insert_post(
+            channel="shehabtelegram2",
+            message_id=9,
+            event_time=iso(now - timedelta(seconds=30)),
+            text="🔴 عاجل | مراسل شهاب: إطلاق نار جنوبي خان يونس https://x.co/1",
+            media=[],
+            url="",
+            normalized="",
+            publish_after=iso(now - timedelta(seconds=5)),
+        )
+        assert post_id is not None
+
+        self.bot.process_due_posts()
+
+        self.assertEqual(
+            self.bot.rewriter.calls,
+            ["عاجل إطلاق نار جنوبي خان يونس"],
+        )
+        self.assertNotIn("مراسل شهاب", self.bot.db.get_post(post_id)["text"])
 
 
 if __name__ == "__main__":

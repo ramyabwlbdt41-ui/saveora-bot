@@ -107,6 +107,23 @@ class BoldPublisherTests(unittest.TestCase):
         self.assertEqual(media[0]["caption"], "<b>ألبوم خبر</b>")
         self.assertEqual(media[0]["parse_mode"], "HTML")
 
+    def test_post_prefix_added_once_to_text_and_caption(self) -> None:
+        self.cfg.post_prefix = "📰 | "
+        self.pub.publish({"rewrite": "عنوان الخبر\n\nمتن الخبر", "media_json": "[]"})
+        self.assertEqual(self.api.calls[0][2], "<b>📰 | عنوان الخبر\n\nمتن الخبر</b>")
+        self.api.calls.clear()
+        self.pub.publish(
+            {"rewrite": "📰 | عنوان مسبوق", "media_json": "[]"}
+        )
+        self.assertEqual(self.api.calls[0][2], "<b>📰 | عنوان مسبوق</b>")
+        self.api.calls.clear()
+        post = {
+            "rewrite": "خبر مصور",
+            "media_json": '[{"type": "photo", "url": "https://x/p.jpg"}]',
+        }
+        self.pub.publish(post)
+        self.assertEqual(self.api.calls[0][2]["caption"], "<b>📰 | خبر مصور</b>")
+
 
 if __name__ == "__main__":
     unittest.main()

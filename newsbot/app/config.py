@@ -74,15 +74,16 @@ class Config:
     post_prefix: str = ""
     poll_interval_seconds: int = 20
     publish_grace_seconds: int = 20
-    dedup_window_hours: int = 6
-    dedup_threshold: float = 0.34
+    dedup_window_hours: int = 12
+    dedup_threshold: float = 0.28
     max_media_mb: int = 45
     max_attempts: int = 12
     fetch_max_pages: int = 8
 
     rewrite_provider: str = "auto"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.5-flash"
+    gemini_model: str = "gemini-3.1-flash-lite"
+    gemini_models: list[str] = field(default_factory=list)
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
     pollinations_model: str = "openai-fast"
@@ -125,14 +126,23 @@ def load_config() -> Config:
         post_prefix=os.getenv("POST_PREFIX", ""),
         poll_interval_seconds=max(5, _env_int("POLL_INTERVAL_SECONDS", 20)),
         publish_grace_seconds=max(0, _env_int("PUBLISH_GRACE_SECONDS", 20)),
-        dedup_window_hours=max(1, _env_int("DEDUP_WINDOW_HOURS", 6)),
-        dedup_threshold=min(0.95, max(0.1, _env_float("DEDUP_THRESHOLD", 0.34))),
+        dedup_window_hours=max(1, _env_int("DEDUP_WINDOW_HOURS", 12)),
+        dedup_threshold=min(0.95, max(0.1, _env_float("DEDUP_THRESHOLD", 0.28))),
         max_media_mb=max(1, _env_int("MAX_MEDIA_MB", 45)),
         max_attempts=max(1, _env_int("MAX_ATTEMPTS", 12)),
         fetch_max_pages=max(1, _env_int("FETCH_MAX_PAGES", 8)),
         rewrite_provider=os.getenv("REWRITE_PROVIDER", "auto").strip().lower(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip(),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip(),
+        gemini_models=[
+            m.strip()
+            for m in os.getenv(
+                "GEMINI_MODELS",
+                "gemini-3.1-flash-lite,gemini-flash-lite-latest,"
+                "gemini-3.1-flash-lite-preview,gemini-3.7-flash",
+            ).split(",")
+            if m.strip()
+        ],
         groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
         groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
         pollinations_model=os.getenv("POLLINATIONS_MODEL", "openai-fast").strip(),

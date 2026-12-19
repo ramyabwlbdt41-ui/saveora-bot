@@ -1,0 +1,103 @@
+name: newsbot
+
+on:
+  schedule:
+    # احتياطي كل 30 دقيقة — التسلسل الذاتي هو الأساس
+    - cron: "8,38 * * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - ".trigger-news"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: newsbot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore state (queue + admins + channels)
+        uses: actions/cache/restore@v4
+        with:
+          path: newsbot/data
+          key: newsbot-data-${{ github.run_id }}
+          restore-keys: |
+            newsbot-data-
+
+      - name: Install deps
+        working-directory: newsbot
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -q -r requirements.txt
+
+      - name: Run bot
+        working-directory: newsbot
+        env:
+          BOT_TOKEN: ${{ secrets.NEWS_BOT_TOKEN }}
+          TARGET_CHANNEL: "@Khanyounis_News"
+          ADMIN_IDS: "1732018269"
+          SEED_CHANNELS: "asmailpress,mohnadQ,ressed2026aa,muthanapress84,M7war_al_krame,QudsN,ShehabTelegram2,nusaairat1,Nuseirat1"
+          DRY_RUN: "0"
+          POST_PREFIX: "📰 | "
+          POLL_INTERVAL_SECONDS: "20"
+          PUBLISH_GRACE_SECONDS: "20"
+          DEDUP_WINDOW_HOURS: "12"
+          DEDUP_THRESHOLD: "0.28"
+          MAX_MEDIA_MB: "45"
+          MAX_ATTEMPTS: "12"
+          FETCH_MAX_PAGES: "8"
+          REWRITE_PROVIDER: "auto"
+          GEMINI_API_KEY: ${{ secrets.NEWS_GEMINI_API_KEY || secrets.AI_KEY }}
+          GEMINI_MODEL: "gemini-3.1-flash-lite"
+          GEMINI_MODELS: "gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite-preview,gemini-3.7-flash"
+          POLLINATIONS_MODEL: "openai-fast"
+          POLLINATIONS_MIN_INTERVAL: "45"
+          DB_PATH: "data/bot.db"
+          LOG_PATH: "logs/bot.log"
+          LOG_LEVEL: "INFO"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          date +%s > /tmp/run_started
+          code=0
+          timeout 21300 python -u -m app.main || code=$?
+          echo "exit code: ${code}"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
+            exit "$code"
+          fi
+
+      - name: Save state (queue + admins + channels)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: newsbot/data
+          key: newsbot-data-${{ github.run_id }}
+
+      - name: Queue next run
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          started=$(cat /tmp/run_started 2>/dev/null || echo 0)
+          now=$(date +%s)
+          if [ $((now - started)) -lt 1200 ]; then
+            echo "run too short — skipping chain, cron will retry"
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/newsbot.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "next run queued"

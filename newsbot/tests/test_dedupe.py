@@ -28,6 +28,29 @@ class DedupeTests(unittest.TestCase):
         self.assertFalse(numbers_compatible(a, b))
         self.assertEqual(similarity(a, b), 0.0)
 
+    def test_comma_and_plain_numbers_are_compatible(self) -> None:
+        a = "لترتفع حصيلة الشهداء إلى 1,794 شهيدًا"
+        b = "لترتفع حصيلة الشهداء إلى 1794 شهيدًا"
+        self.assertTrue(numbers_compatible(a, b))
+        self.assertGreater(similarity(a, b), 0.8)
+
+    def test_same_toll_different_wording_is_similar(self) -> None:
+        a = (
+            "عاجل | وزارة الصحة في غزة: 6 شهداء، بينهم اثنان ارتقيا متأثرَين "
+            "بجراحهما، و12 مصابًا وصلوا المستشفيات خلال 48 ساعة، لترتفع حصيلة "
+            "الشهداء منذ وقف إطلاق النار إلى 1794 شهيدًا."
+        )
+        b = (
+            "وزارة الصحة بغزة: 6 شهداء و12 مصابًا خلال 48 ساعة، لترتفع حصيلة "
+            "العدوان إلى 74,933 شهيدًا و176,638 مصابًا."
+        )
+        self.assertGreaterEqual(similarity(a, b), 0.28)
+
+    def test_different_stories_are_not_similar(self) -> None:
+        a = "الاحتلال يغلق بوابة محطة عرابة على شارع جنين نابلس"
+        b = "طائرة استطلاع من نوع هيرمز 450 تحلق في أجواء شمال شرق مخيم جباليا"
+        self.assertLess(similarity(a, b), 0.28)
+
     def test_arabic_digits(self) -> None:
         self.assertIn("15", extract_numbers("الموعد ١٥ كانون الأول"))
 

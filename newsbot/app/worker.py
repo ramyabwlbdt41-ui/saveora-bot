@@ -20,7 +20,12 @@ from .parser import (
 from .publisher import Publisher
 from .rewriter import Rewriter
 from .ads import detect_ad
-from .sanitize import strip_channel_phrases, strip_source_signature
+from .sanitize import (
+    strip_all_channel_phrases,
+    strip_channel_phrases,
+    strip_news_clutter,
+    strip_source_signature,
+)
 from .telegram import TelegramAPI, TelegramError
 
 log = logging.getLogger(__name__)
@@ -231,6 +236,7 @@ class NewsBot:
                 ad_reason,
             )
             return
+        text = strip_news_clutter(text) or text
         post_id = self.db.insert_post(
             channel=post.channel,
             message_id=post.message_id,
@@ -316,6 +322,17 @@ class NewsBot:
             if next_attempt and next_attempt > now:
                 return
 
+            if post.get("rewrite") is None:
+                # Clean posts queued before clutter/branding stripping existed.
+                stored = post.get("text") or ""
+                clean_text = strip_news_clutter(
+                    strip_all_channel_phrases(stored)
+                )
+                if clean_text and clean_text != stored:
+                    self.db.set_text(post["id"], clean_text)
+                    post["text"] = clean_text
+                    stored = clean_text
+
             if post.get("rewrite") is None and detect_ad(post.get("text") or ""):
                 # Defensive check for posts queued before ad filtering existed.
                 self.db.skip_post(post["id"], "advertisement")
@@ -328,10 +345,30 @@ class NewsBot:
 
             if post.get("rewrite") is None:
                 waits = int(post.get("rewrite_waits") or 0)
-                max_waits = 3 if getattr(self.rewriter, "keyless", True) else 1
-                result = self.rewriter.rewrite(
-                    post.get("text") or "", allow_defer=waits < max_waits
+                max_waits = 3 if getattr(self.rewriter, "keyless", True) else 4
+                recent_since = iso(
+                    utcnow() - timedelta(hours=self.config.dedup_window_hours)
                 )
+                recent_posts = self.db.get_recent_posts(
+                    recent_since, statuses=("sent",)
+                )[-12:]
+                recent_texts = [
+                    item.get("rewrite") or item.get("text") or ""
+                    for item in recent_posts
+                ]
+                result = self.rewriter.rewrite(
+                    post.get("text") or "",
+                    allow_defer=waits < max_waits,
+                    recent=recent_texts,
+                )
+                if result.status == "duplicate":
+                    self.db.skip_post(post["id"], "duplicate story")
+                    log.info(
+                        "Skipped duplicate story %s/%s",
+                        post["channel"],
+                        post["message_id"],
+                    )
+                    continue
                 if result.status == "deferred":
                     delay = max(1, int(result.retry_after or 30))
                     self.db.defer_post(
@@ -356,7 +393,9 @@ class NewsBot:
                     )
 
             if post.get("rewrite"):
-                cleaned = strip_source_signature(post["rewrite"], self.channel_names())
+                cleaned = strip_all_channel_phrases(
+                    strip_source_signature(post["rewrite"], self.channel_names())
+                )
                 if cleaned != post["rewrite"]:
                     self.db.set_rewrite(
                         post["id"], cleaned, post.get("rewrite_status") or "ok"

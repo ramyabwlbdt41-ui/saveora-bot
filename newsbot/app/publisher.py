@@ -43,6 +43,9 @@ class Publisher:
         force: bool = False,
     ) -> str:
         text = (post.get("rewrite") or post.get("text") or "").strip()
+        prefix = self.config.post_prefix or ""
+        if prefix and not text.startswith(prefix) and not text.startswith(prefix.strip()):
+            text = prefix + text
         media = self._media(post)
         target = chat_id or self.config.target_channel
         if self.config.dry_run and not force:

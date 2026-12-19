@@ -55,12 +55,37 @@ def extract_links(text: str) -> set[str]:
     return links
 
 
+def canonical_numbers(text: str) -> set[str]:
+    """Numbers in a canonical form: «1,794» and «١٧٩٤» both become «1794»."""
+    result: set[str] = set()
+    for number in extract_numbers(text):
+        cleaned = number.replace(",", "").replace("٬", "").strip()
+        if not cleaned:
+            continue
+        if cleaned.replace(".", "", 1).isdigit():
+            if "." in cleaned:
+                cleaned = cleaned.rstrip("0").rstrip(".")
+            else:
+                cleaned = str(int(cleaned)) if cleaned.isdigit() else cleaned
+            result.add(cleaned)
+        else:
+            result.add(cleaned)
+    return result
+
+
 def numbers_compatible(a: str, b: str) -> bool:
-    na = extract_numbers(a)
-    nb = extract_numbers(b)
+    na = canonical_numbers(a)
+    nb = canonical_numbers(b)
     if not na or not nb:
         return True
-    return na.issubset(nb) or nb.issubset(na)
+    return not na.isdisjoint(nb)
+
+
+def _char_ngrams(text: str, size: int = 4) -> set[str]:
+    compact = normalize_for_match(text).replace(" ", "")
+    if len(compact) < size:
+        return {compact} if compact else set()
+    return {compact[i : i + size] for i in range(len(compact) - size + 1)}
 
 
 def similarity(a: str, b: str) -> float:
@@ -84,15 +109,23 @@ def similarity(a: str, b: str) -> float:
     inter = len(sa & sb)
     union = len(sa | sb)
     jaccard = inter / union if union else 0.0
-    sequence = SequenceMatcher(None, na, nb).ratio()
-    score = 0.62 * jaccard + 0.38 * sequence
 
+    grams_a = _char_ngrams(a)
+    grams_b = _char_ngrams(b)
+    gram_union = len(grams_a | grams_b)
+    gram_jaccard = len(grams_a & grams_b) / gram_union if gram_union else 0.0
+
+    sequence = SequenceMatcher(None, na, nb).ratio()
+    score = 0.45 * jaccard + 0.35 * gram_jaccard + 0.20 * sequence
+
+    # Two stories that share almost all their words are duplicates even when
+    # one adds a little detail.
     overlap = inter / min(len(sa), len(sb))
-    if overlap >= 0.8 and jaccard >= 0.25:
-        score = max(score, 0.70)
+    if overlap >= 0.85 and jaccard >= 0.45:
+        score = max(score, 0.72)
 
     shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
-    if len(shorter) / max(1, len(longer)) >= 0.45 and shorter in longer:
+    if len(shorter) / max(1, len(longer)) >= 0.55 and shorter in longer:
         score = max(score, 0.72)
 
     return min(1.0, score)

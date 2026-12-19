@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from app.sanitize import strip_channel_phrases, strip_source_signature
+from app.sanitize import (
+    strip_all_channel_phrases,
+    strip_channel_phrases,
+    strip_news_clutter,
+    strip_source_signature,
+)
 
 
 class SanitizeTests(unittest.TestCase):
@@ -40,9 +45,28 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(cleaned, "🔴 عاجل | استشهاد الشاب حمودة طافش")
         self.assertNotIn("مراسل شهاب", cleaned)
 
-    def test_shehab_phrase_not_removed_from_other_channels(self) -> None:
-        text = "مراسل شهاب: خبر من قناة أخرى"
-        self.assertEqual(strip_channel_phrases(text, "QudsN"), text)
+    def test_removes_shehab_branding_from_any_channel(self) -> None:
+        for phrase in ("متابعة شهاب | ", "خاص شهاب | ", "مراسل شهاب: ", "أبو حبل لـ شهاب: "):
+            text = phrase + "خبر مهم"
+            cleaned = strip_all_channel_phrases(text)
+            self.assertNotIn("شهاب", cleaned)
+
+    def test_removes_m7war_branding(self) -> None:
+        text = "🔹 ترجمة عبرية || حدشوت بزمان: مروحيات تحلق فوق نابلس"
+        cleaned = strip_all_channel_phrases(text)
+        self.assertNotIn("ترجمة عبرية", cleaned)
+        self.assertNotIn("حدشوت بزمان", cleaned)
+        self.assertIn("مروحيات تحلق فوق نابلس", cleaned)
+
+    def test_strip_news_clutter(self) -> None:
+        text = "📌 #صور | إطلاق نار جنوبي خان يونس https://shehabnews.net/x"
+        cleaned = strip_news_clutter(text)
+        self.assertEqual(cleaned, "صور إطلاق نار جنوبي خان يونس")
+
+    def test_strip_news_clutter_keeps_names_numbers(self) -> None:
+        text = "وزير الأمن أفيغدور ليبرمان: 6 شهداء و12 مصابًا خلال 48 ساعة."
+        cleaned = strip_news_clutter(text)
+        self.assertEqual(cleaned, text)
 
 
 if __name__ == "__main__":
