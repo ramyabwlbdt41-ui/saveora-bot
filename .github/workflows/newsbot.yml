@@ -54,7 +54,7 @@ jobs:
           POLL_INTERVAL_SECONDS: "20"
           PUBLISH_GRACE_SECONDS: "20"
           DEDUP_WINDOW_HOURS: "12"
-          DEDUP_THRESHOLD: "0.28"
+          DEDUP_THRESHOLD: "0.34"
           MAX_MEDIA_MB: "45"
           MAX_ATTEMPTS: "12"
           FETCH_MAX_PAGES: "8"

@@ -20,6 +20,35 @@ STOPWORDS = {
     "يا", "اي", "أي", "كما", "عند", "عندما", "الان", "الآن", "هنا", "هناك",
 }
 
+# Words that describe the *type* of an incident or a generic place, never the
+# identity of a specific event. Two short alerts built only from these words
+# (e.g. «إطلاق نار شرق حي الزيتون» and «إطلاق نار شرق قرية المصدر») are not
+# duplicates unless they also share a distinctive token (a place, a name...).
+# All entries are in normalized_for_match form.
+GENERIC_INCIDENT_TOKENS = {
+    "اطلاق", "نار", "مكثف", "كثيف", "متقطع", "تجدد", "قصف", "مدفعي",
+    "صاروخي", "غاره", "غارات", "غارتين", "غارتان", "طيران", "مسيره",
+    "الاحتلال", "اليات", "دبابات", "مدفعيه", "جيش", "اسرائيلي",
+    "الاسرائيلي", "عاجل", "عاجله", "سماع", "دوي", "انفجار", "انفجارين",
+    "انفجارات", "استهداف", "قذائف", "مدينه", "منطقه", "قريه", "حي", "مخيم",
+    "بلده", "قطاع", "مناطق", "محيط", "تجاه", "بمحاذاه", "التابع",
+    "التابعه", "اثر", "جراء", "خلال", "منذ", "اليوم", "امس", "الليله",
+    "الماضيه", "الماضي", "ناحيه", "صوب", "نحو", "قرب", "متابعه", "خاص",
+    "شرق", "شرقي", "شرقيه", "غرب", "غربي", "غربيه", "شمال", "شمالي",
+    "شماليه", "جنوب", "جنوبي", "جنوبيه", "وسط", "وسطي",
+}
+
+DIRECTION_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"شمال", "شمالي", "شماليه"}),
+    frozenset({"جنوب", "جنوبي", "جنوبيه"}),
+    frozenset({"شرق", "شرقي", "شرقيه"}),
+    frozenset({"غرب", "غربي", "غربيه"}),
+)
+DIRECTION_AXES: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (DIRECTION_GROUPS[0], DIRECTION_GROUPS[1]),
+    (DIRECTION_GROUPS[2], DIRECTION_GROUPS[3]),
+)
+
 
 def normalize_for_match(text: str) -> str:
     text = text or ""
@@ -106,6 +135,21 @@ def similarity(a: str, b: str) -> float:
         return 0.0
 
     sa, sb = set(ta), set(tb)
+
+    # Two alerts about the same kind of incident in different places are
+    # different stories, even if the generic wording is identical.
+    distinctive_a = sa - GENERIC_INCIDENT_TOKENS
+    distinctive_b = sb - GENERIC_INCIDENT_TOKENS
+    if distinctive_a and distinctive_b and distinctive_a.isdisjoint(distinctive_b):
+        return 0.0
+    for positive, negative in DIRECTION_AXES:
+        a_pos, a_neg = bool(sa & positive), bool(sa & negative)
+        b_pos, b_neg = bool(sb & positive), bool(sb & negative)
+        if (a_pos and b_neg and not (a_neg or b_pos)) or (
+            a_neg and b_pos and not (a_pos or b_neg)
+        ):
+            return 0.0
+
     inter = len(sa & sb)
     union = len(sa | sb)
     jaccard = inter / union if union else 0.0

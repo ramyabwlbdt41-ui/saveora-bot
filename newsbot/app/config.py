@@ -75,7 +75,7 @@ class Config:
     poll_interval_seconds: int = 20
     publish_grace_seconds: int = 20
     dedup_window_hours: int = 12
-    dedup_threshold: float = 0.28
+    dedup_threshold: float = 0.34
     max_media_mb: int = 45
     max_attempts: int = 12
     fetch_max_pages: int = 8
@@ -127,7 +127,7 @@ def load_config() -> Config:
         poll_interval_seconds=max(5, _env_int("POLL_INTERVAL_SECONDS", 20)),
         publish_grace_seconds=max(0, _env_int("PUBLISH_GRACE_SECONDS", 20)),
         dedup_window_hours=max(1, _env_int("DEDUP_WINDOW_HOURS", 12)),
-        dedup_threshold=min(0.95, max(0.1, _env_float("DEDUP_THRESHOLD", 0.28))),
+        dedup_threshold=min(0.95, max(0.1, _env_float("DEDUP_THRESHOLD", 0.34))),
         max_media_mb=max(1, _env_int("MAX_MEDIA_MB", 45)),
         max_attempts=max(1, _env_int("MAX_ATTEMPTS", 12)),
         fetch_max_pages=max(1, _env_int("FETCH_MAX_PAGES", 8)),

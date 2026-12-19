@@ -14,7 +14,9 @@ from .parser import (
     ParsedPost,
     PreviewError,
     bootstrap_channel,
+    fetch_page,
     fetch_posts,
+    parse_page,
     validate_channel,
 )
 from .publisher import Publisher
@@ -260,7 +262,12 @@ class NewsBot:
             return
 
         since = iso(utcnow() - timedelta(hours=self.config.dedup_window_hours))
-        recent = self.db.get_recent_posts(since, exclude_id=post_id)
+        # Compare only against live posts (pending/sent). Duplicate rows are
+        # never used as leaders: chaining through them could drag in stale
+        # posts from outside the window and swallow unrelated news.
+        recent = self.db.get_recent_posts(
+            since, exclude_id=post_id, statuses=("pending", "sent")
+        )
         priorities = {
             c["username"]: int(c["priority"] or 0)
             for c in self.db.list_channels()
@@ -271,37 +278,92 @@ class NewsBot:
         for candidate in recent:
             score = similarity(post["text"], candidate["text"])
             if score >= self.config.dedup_threshold:
+                candidate["priority"] = priorities.get(candidate["channel"], 0)
                 matches.append(candidate)
 
         if not matches:
             return
 
-        leaders: dict[int, dict[str, Any]] = {}
-        for candidate in matches:
-            leader_id = int(candidate["duplicate_of"] or candidate["id"])
-            leader = self.db.get_post(leader_id)
-            if not leader:
-                continue
-            leader["priority"] = priorities.get(leader["channel"], 0)
-            leaders[leader_id] = leader
-
-        if not leaders:
-            return
-
-        best = choose_best(list(leaders.values()))
+        best = choose_best(matches)
         if not best:
             return
+        best_score = similarity(post["text"], best["text"])
 
         if best.get("status") != "sent" and is_better(post, best):
             self.db.promote_leader(post_id, best["id"])
             log.info(
-                "New post %s replaced duplicate leader %s", post_id, best["id"]
+                "New post %s replaced duplicate leader %s (score %.2f)",
+                post_id,
+                best["id"],
+                best_score,
             )
         else:
             self.db.set_duplicate(post_id, best["id"])
-            log.info("Post %s marked duplicate of %s", post_id, best["id"])
+            log.info(
+                "Post %s marked duplicate of %s (score %.2f)",
+                post_id,
+                best["id"],
+                best_score,
+            )
 
     # ----------------------------------------------------------------- publishing
+    CHANNEL_RECENT_LIMIT = 12
+    CHANNEL_RECENT_TTL = 20.0
+
+    def _channel_recent_texts(self) -> list[str]:
+        """Latest posts visible on the target channel (oldest to newest)."""
+        target = (self.config.target_channel or "").strip().lstrip("@")
+        if not target:
+            return []
+        now = time.monotonic()
+        cached = getattr(self, "_channel_recent_cache", None)
+        if cached is not None and now - cached[0] < self.CHANNEL_RECENT_TTL:
+            return list(cached[1])
+        texts: list[str] = []
+        try:
+            html = fetch_page(target)
+            posts = parse_page(html, target) or []
+            texts = [
+                (p.text or "").strip() for p in posts if (p.text or "").strip()
+            ][-self.CHANNEL_RECENT_LIMIT :]
+        except Exception as exc:  # noqa: BLE001 - fall back to our DB history
+            log.debug("Could not read target channel history: %s", exc)
+            texts = []
+        self._channel_recent_cache = (now, list(texts))
+        return texts
+
+    def recent_published_texts(self) -> list[str]:
+        """What was recently published on our channel, for dedupe context.
+
+        The target channel itself is the source of truth so posts made by
+        admins or other tools are seen too; very recent DB rewrites are
+        merged in because a just-published post may not appear on the public
+        preview page immediately.
+        """
+        now = utcnow()
+        recent_since = iso(now - timedelta(hours=self.config.dedup_window_hours))
+        recent_posts = self.db.get_recent_posts(recent_since, statuses=("sent",))[
+            -12:
+        ]
+        db_texts = [
+            (item.get("rewrite") or item.get("text") or "").strip()
+            for item in recent_posts
+        ]
+        channel_texts = self._channel_recent_texts()
+        if not channel_texts:
+            return [text for text in db_texts if text]
+        result = list(channel_texts)
+        known = {normalize_for_match(text)[:140] for text in result}
+        fresh_cutoff = iso(now - timedelta(seconds=120))
+        for item, text in zip(recent_posts, db_texts):
+            if not text or (item.get("updated_at") or "") < fresh_cutoff:
+                continue
+            key = normalize_for_match(text)[:140]
+            if key and key not in known:
+                result.append(text)
+                known.add(key)
+        return result[-self.CHANNEL_RECENT_LIMIT :]
+
     def process_due_posts(self) -> None:
         if self.db.kv_get("paused") == "1":
             return
@@ -346,16 +408,7 @@ class NewsBot:
             if post.get("rewrite") is None:
                 waits = int(post.get("rewrite_waits") or 0)
                 max_waits = 3 if getattr(self.rewriter, "keyless", True) else 4
-                recent_since = iso(
-                    utcnow() - timedelta(hours=self.config.dedup_window_hours)
-                )
-                recent_posts = self.db.get_recent_posts(
-                    recent_since, statuses=("sent",)
-                )[-12:]
-                recent_texts = [
-                    item.get("rewrite") or item.get("text") or ""
-                    for item in recent_posts
-                ]
+                recent_texts = self.recent_published_texts()
                 result = self.rewriter.rewrite(
                     post.get("text") or "",
                     allow_defer=waits < max_waits,

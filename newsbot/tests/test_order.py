@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from app.config import Config
 from app.db import iso, utcnow
+from app.parser import PreviewError
 from app.rewriter import RewriteResult
 from app.worker import NewsBot
 
@@ -59,8 +61,14 @@ class StrictOrderTests(unittest.TestCase):
         self.bot.db.initialize()
         self.bot.rewriter = FakeRewriter()
         self.bot.publisher = FakePublisher()
+        # Unit tests must never hit the real target channel preview.
+        self.channel_patch = patch(
+            "app.worker.fetch_page", side_effect=PreviewError("offline")
+        )
+        self.channel_patch.start()
 
     def tearDown(self) -> None:
+        self.channel_patch.stop()
         self.bot._main_db.close()
         self.tmp.cleanup()
 
@@ -158,6 +166,18 @@ class StrictOrderTests(unittest.TestCase):
         self.assertEqual(self.bot.rewriter.recent_calls[0], [])
         self.assertEqual(
             self.bot.rewriter.recent_calls[1], ["محتوى معاد صياغته: خبر 1"]
+        )
+
+    def test_channel_history_is_used_as_recent_context(self) -> None:
+        now = utcnow()
+        self.add("a", 1, iso(now - timedelta(seconds=30)), iso(now - timedelta(seconds=5)))
+        self.bot._channel_recent_texts = lambda: ["منشور سابق ظاهر على القناة"]
+
+        self.bot.process_due_posts()
+
+        self.assertEqual(
+            self.bot.rewriter.recent_calls[0],
+            ["منشور سابق ظاهر على القناة"],
         )
 
     def test_stale_post_text_is_cleaned_before_rewrite(self) -> None:
