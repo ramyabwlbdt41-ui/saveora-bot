@@ -591,11 +591,14 @@ class NewsBot:
         user = message.get("from", {})
         user_id = user.get("id")
         text = (message.get("text") or "").strip()
-        if not chat_id or not user_id or not text:
+        if not chat_id or not user_id:
             return
         # Channel direct-message chats require a topic id when replying and
         # are not used for bot control; only handle private chats with the bot.
         if chat.get("type") != "private":
+            return
+        awaiting_admin = self.pending_state.get(user_id) == "awaiting_admin"
+        if not text and not awaiting_admin:
             return
 
         if not self.config.admin_ids and not self.db.list_admins():
@@ -621,6 +624,24 @@ class NewsBot:
             )
             return
 
+        if self.pending_state.get(user_id) == "awaiting_admin":
+            forwarded_id = self._forwarded_user_id(message)
+            if forwarded_id:
+                self.pending_state.pop(user_id, None)
+                self.add_admin_by_id(chat_id, forwarded_id)
+                return
+            if not text:
+                self.api.send_message(
+                    chat_id,
+                    "ابعت ID رقمي أو @username، أو حوّل رسالة من الشخص المطلوب.",
+                )
+                return
+            if not text.startswith("/"):
+                self.pending_state.pop(user_id, None)
+                self.add_admin_from_text(chat_id, text)
+                return
+            self.pending_state.pop(user_id, None)
+
         if self.pending_state.get(user_id) == "awaiting_channel" and not text.startswith("/"):
             self.pending_state.pop(user_id, None)
             self.add_channel_from_text(chat_id, text)
@@ -643,6 +664,8 @@ class NewsBot:
                 )
         elif command == "/channels":
             self.send_channel_list(chat_id)
+        elif command == "/admins":
+            self.send_admin_list(chat_id)
         elif command == "/status":
             self.send_status(chat_id)
         elif command == "/pause":
@@ -673,6 +696,7 @@ class NewsBot:
                 "/start — لوحة التحكم\n"
                 "/addchannel — إضافة قناة\n"
                 "/channels — القنوات\n"
+                "/admins — المشرفون\n"
                 "/status — الحالة\n"
                 "/test — اختبار إرسال آخر خبر لك فقط\n"
                 "/pause — إيقاف النشر\n"
@@ -686,6 +710,7 @@ class NewsBot:
             "inline_keyboard": [
                 [{"text": "➕ إضافة قناة", "callback_data": "add"}],
                 [{"text": "📋 القنوات", "callback_data": "list"}],
+                [{"text": "👤 المشرفون", "callback_data": "admins"}],
                 [{"text": "📊 الحالة", "callback_data": "status"}],
                 [{"text": "🧪 اختبار الوسائط (لك فقط)", "callback_data": "test"}],
                 [
@@ -734,7 +759,34 @@ class NewsBot:
         elif data.startswith("del:"):
             username = data.split(":", 1)[1]
             self.db.remove_channel(username)
+            self.next_fetch.pop(username, None)
             self.send_channel_list(chat_id, message_id)
+        elif data == "admins":
+            self.send_admin_list(chat_id, message_id)
+        elif data == "addadmin":
+            self.pending_state[user_id] = "awaiting_admin"
+            self.api.send_message(
+                chat_id,
+                "ابعت ID رقمي للمشرف الجديد أو @username،\n"
+                "أو حوّل لي أي رسالة من الشخص المطلوب.",
+            )
+        elif data.startswith("rmadmin:"):
+            raw_id = data.split(":", 1)[1].strip()
+            try:
+                target_id = int(raw_id)
+            except ValueError:
+                return
+            if target_id in self.config.admin_ids:
+                self.api.send_message(
+                    chat_id,
+                    f"المشرف {target_id} أساسي من إعدادات البوت ولا يمكن إزالته من هنا.",
+                )
+                return
+            if target_id == user_id:
+                self.api.send_message(chat_id, "لا يمكنك إزالة نفسك من المشرفين.")
+                return
+            self.db.remove_admin(target_id)
+            self.send_admin_list(chat_id, message_id)
         elif data == "status":
             self.send_status(chat_id, message_id)
         elif data == "test":
@@ -837,6 +889,107 @@ class NewsBot:
             text = "\n".join(lines)
             keyboard = {"inline_keyboard": keyboard_rows}
 
+        if message_id:
+            try:
+                self.api.edit_message_text(chat_id, message_id, text, reply_markup=keyboard)
+                return
+            except TelegramError:
+                pass
+        self.api.send_message(chat_id, text, reply_markup=keyboard)
+
+    @staticmethod
+    def _forwarded_user_id(message: dict[str, Any]) -> int | None:
+        fwd = message.get("forward_from")
+        if isinstance(fwd, dict) and fwd.get("id"):
+            try:
+                return int(fwd["id"])
+            except (TypeError, ValueError):
+                pass
+        origin = message.get("forward_origin")
+        if isinstance(origin, dict):
+            sender = origin.get("sender_user")
+            if isinstance(sender, dict) and sender.get("id"):
+                try:
+                    return int(sender["id"])
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    def add_admin_by_id(self, chat_id: int, target_id: int) -> None:
+        target_id = int(target_id)
+        if self.is_admin(target_id):
+            self.api.send_message(
+                chat_id, f"المشرف {target_id} مضاف أصلًا."
+            )
+            return
+        self.db.add_admin(target_id)
+        log.info("Admin %s added by bot admin", target_id)
+        self.api.send_message(
+            chat_id,
+            f"✅ تمت إضافة المشرف {target_id}.\n"
+            "صار يقدر يتحكم بالبوت من حسابه.",
+        )
+
+    def add_admin_from_text(self, chat_id: int, raw: str) -> None:
+        value = raw.strip()
+        if value.isdigit():
+            self.add_admin_by_id(chat_id, int(value))
+            return
+        username = (
+            value.replace("https://", "")
+            .replace("http://", "")
+            .replace("t.me/", "")
+            .replace("telegram.me/", "")
+            .strip()
+            .strip("/")
+            .lstrip("@")
+        )
+        if not username or not all(ch.isalnum() or ch == "_" for ch in username):
+            self.api.send_message(
+                chat_id,
+                "ما قدرت أقرأ المعرف. ابعت ID رقمي أو @username، أو حوّل رسالة من الشخص.",
+            )
+            return
+        try:
+            chat = self.api.call("getChat", {"chat_id": f"@{username}"})
+            target_id = int(chat["id"])
+        except Exception as exc:  # noqa: BLE001
+            self.api.send_message(
+                chat_id,
+                f"ما قدرت ألاقي @{username}: {str(exc)[:150]}\n"
+                "جرّب ترسل ID رقمي أو تحوّل رسالة من الشخص.",
+            )
+            return
+        self.add_admin_by_id(chat_id, target_id)
+
+    def send_admin_list(
+        self, chat_id: int, message_id: int | None = None
+    ) -> None:
+        fixed_admins = sorted(self.config.admin_ids)
+        db_admins = [
+            admin_id
+            for admin_id in sorted(self.db.list_admins())
+            if admin_id not in self.config.admin_ids
+        ]
+        lines = ["👤 المشرفون على البوت:"]
+        if not fixed_admins and not db_admins:
+            lines.append("ما في مشرفين مضافين.")
+        for admin_id in fixed_admins:
+            lines.append(f"• {admin_id} — أساسي (من الإعدادات)")
+        for admin_id in db_admins:
+            lines.append(f"• {admin_id}")
+        lines.append("")
+        lines.append("للإضافة: ID رقمي أو @username أو تحويل رسالة من الشخص.")
+        keyboard_rows = [
+            [{"text": f"❌ إزالة {admin_id}", "callback_data": f"rmadmin:{admin_id}"}]
+            for admin_id in db_admins
+        ]
+        keyboard_rows.append(
+            [{"text": "➕ إضافة مشرف", "callback_data": "addadmin"}]
+        )
+        keyboard_rows.append([{"text": "🔙 رجوع", "callback_data": "menu"}])
+        keyboard = {"inline_keyboard": keyboard_rows}
+        text = "\n".join(lines)
         if message_id:
             try:
                 self.api.edit_message_text(chat_id, message_id, text, reply_markup=keyboard)

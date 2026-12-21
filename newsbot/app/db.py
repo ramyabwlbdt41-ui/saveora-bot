@@ -106,9 +106,29 @@ class Database:
             )
 
     # ------------------------------------------------------------------ channels
+    def _removed_channels(self) -> set[str]:
+        raw = self.kv_get("removed_channels", "[]") or "[]"
+        try:
+            values = json.loads(raw)
+        except (TypeError, ValueError):
+            return set()
+        if not isinstance(values, list):
+            return set()
+        return {str(v).strip().lower() for v in values if str(v).strip()}
+
+    def _save_removed_channels(self, removed: set[str]) -> None:
+        self.conn.execute(
+            "INSERT INTO kv (key, value) VALUES ('removed_channels', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps(sorted(removed), ensure_ascii=False),),
+        )
+
     def seed_channels(self, usernames: Iterable[str]) -> None:
         now = now_iso()
+        removed = self._removed_channels()
         for username in usernames:
+            if username.strip().lower() in removed:
+                continue
             self.conn.execute(
                 """
                 INSERT OR IGNORE INTO channels
@@ -121,6 +141,9 @@ class Database:
 
     def add_channel(self, username: str, title: str = "", priority: int = 0) -> None:
         now = now_iso()
+        removed = self._removed_channels()
+        removed.discard(username.strip().lower())
+        self._save_removed_channels(removed)
         self.conn.execute(
             """
             INSERT INTO channels
@@ -137,7 +160,19 @@ class Database:
         self.conn.commit()
 
     def remove_channel(self, username: str) -> None:
+        removed = self._removed_channels()
+        removed.add(username.strip().lower())
+        self._save_removed_channels(removed)
         self.conn.execute("DELETE FROM channels WHERE username = ?", (username,))
+        self.conn.execute(
+            """
+            UPDATE posts
+            SET status = 'discarded', last_error = 'source channel removed',
+                updated_at = ?
+            WHERE channel = ? AND status = 'pending'
+            """,
+            (now_iso(), username),
+        )
         self.conn.commit()
 
     def list_channels(self, enabled_only: bool = False) -> list[dict[str, Any]]:
@@ -420,6 +455,10 @@ class Database:
 
     def list_admins(self) -> list[int]:
         return [int(row["user_id"]) for row in self.conn.execute("SELECT user_id FROM admins").fetchall()]
+
+    def remove_admin(self, user_id: int) -> None:
+        self.conn.execute("DELETE FROM admins WHERE user_id = ?", (int(user_id),))
+        self.conn.commit()
 
     def is_admin(self, user_id: int) -> bool:
         row = self.conn.execute(
